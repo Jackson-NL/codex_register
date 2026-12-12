@@ -36,6 +36,24 @@ NORMAL_STATUSES = ("active", "cooling")
 STATUS_COLUMN_NAME = "status"
 NORMAL_SQL_LITERALS = tuple(s.lower() for s in NORMAL_STATUSES)
 
+# 刷新失败里「凭据确实失效」的错误码：这类失败必须判异常并允许自动重登。
+# 实测依据：上游对已吊销的 AT 返回 401 + `code: token_revoked`，但 JWT 的 exp 不变，
+# 所以只校验 exp 永远发现不了失效，必须靠这个持久化的失败事实来补。
+CREDENTIAL_FATAL_ERRORS = frozenset(
+    {
+        "upstream_401",
+        "rt_invalid",
+        "at_invalid_no_rt",
+        "identity_mismatch",
+        "missing_credentials",
+        "invalid_grant",
+        "unauthorized",
+    }
+)
+
+# 别名：account_refresh 侧用它判断是否把 status 打成 unhealthy（同源，避免两份清单漂移）。
+ABNORMAL_STATUSES_FOR_REFRESH = CREDENTIAL_FATAL_ERRORS
+
 
 def is_normal(status: object) -> bool:
     """仅按 status 字段判定（不含凭据）。SQL 粗筛与历史调用方用它。"""
@@ -80,6 +98,9 @@ def health_of(account, *, expires_at=None, now=None) -> str:
 
     `expires_at` 可由调用方传入已解析的过期时间（列表接口为避免重复解码 JWT 会传）；
     不传则用 `parse_jwt_exp` 从账号自身解。
+
+    除了 status 与 exp，还看「上次刷新是否被上游拒绝」：被吊销的 AT **不会**改写
+    已签发 JWT 的 exp，所以只看 exp 会把 token_revoked 的账号判成正常（实测 9 个）。
     """
     def pick(key):
         if isinstance(account, dict):
@@ -91,7 +112,33 @@ def health_of(account, *, expires_at=None, now=None) -> str:
         from .token_utils import parse_jwt_exp
 
         expires_at = parse_jwt_exp(str(token))
+
+    refresh_failed = str(pick("oauth_refresh_status") or "").strip().lower() == "failed"
+    if refresh_failed:
+        # 只有「凭据失效」类失败才是异常；网络/额度类失败不影响可用性判定。
+        error_text = str(pick("oauth_refresh_error") or "").strip()
+        if _is_credential_fatal(error_text):
+            return ABNORMAL
+
     return NORMAL if is_healthy(pick("status"), token, expires_at, now=now) else ABNORMAL
+
+
+def _is_credential_fatal(error_text: str) -> bool:
+    """刷新错误文案能否判定为「凭据已失效」。
+
+    刷新服务写入的是 ERRORS 里的中文文案（如「上游返回未授权，凭据可能已失效」），
+    不是错误码，所以按关键字匹配；同时兼容直接存错误码的历史数据。
+    """
+    text = error_text.strip().lower()
+    if not text:
+        return False
+    if text in CREDENTIAL_FATAL_ERRORS:
+        return True
+    markers = (
+        "未授权", "凭据可能已失效", "refresh token 已失效", "rt 已失效",
+        "token_revoked", "invalid_grant", "unauthorized", "401",
+    )
+    return any(marker.lower() in text for marker in markers)
 
 
 def bucket(status: object) -> str:

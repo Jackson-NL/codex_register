@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from ..models import Account, utcnow
 from .account_relogin_protocol import (
+    CLIENT_ID,
     ReloginError,
     ReloginResult,
     relogin_via_protocol,
@@ -24,11 +25,52 @@ from .account_relogin_protocol import (
 
 TERMINAL = {"succeeded", "partial", "failed", "canceled"}
 LOGGER = logging.getLogger(__name__)
+
+# 库内 RT 轮换（refresh_token grant）：调用形态对齐 account_refresh 的已验证实现。
+# OpenAI 的 RT 是轮换式的——成功响应携带新 RT、旧 RT 作废，调用方必须把新 RT
+# 回写账号库（_persist_result 只在拿到新 RT 时覆盖，恰好满足这个约束）。
+RT_REFRESH_URL = "https://auth.openai.com/oauth/token"
+
+
+class RTRefreshError(RuntimeError):
+    """库内 RT 轮换失败（RT 失效/被并发任务轮换/上游拒绝）。"""
+
+# Base32（RFC 4648）字符集，TOTP 密钥只允许这些字符。
+_TOTP_BASE32 = re.compile(r"^[A-Z2-7]+=*$")
+
+
+def _normalize_totp_secret(raw: object) -> str:
+    """把用户输入的 2FA 密钥规整成可入库的 Base32 字符串。
+
+    接受三种常见写法：
+      - 裸 Base32：  JBSWY3DPEHPK3PXP
+      - 带空格/横线：jbswy3dp ehpk3pxp / JBSWY3DP-EHPK3PXP
+      - otpauth URI：otpauth://totp/xxx?secret=JBSWY3DPEHPK3PXP&...
+    无法识别（例如用户误把密码或 6 位验证码填进密钥框）时返回空串，
+    调用方据此跳过写库，避免把垃圾值当成密钥存进去。
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    if text.lower().startswith("otpauth://"):
+        match = re.search(r"[?&]secret=([A-Za-z2-7=]+)", text, re.IGNORECASE)
+        if not match:
+            return ""
+        text = match.group(1)
+    cleaned = re.sub(r"[\s\-]+", "", text).upper().rstrip("=")
+    # 长度约束：太短不可能是有效密钥；超过 512 位显然不是。
+    if not (8 <= len(cleaned) <= 512):
+        return ""
+    if not _TOTP_BASE32.match(cleaned):
+        return ""
+    return cleaned
+
 STAGES = {
     "starting": "准备连接",
     "web_csrf": "初始化网页会话",
     "web_authorize": "网页登录授权",
     "email": "提交邮箱",
+    "password_fallback": "改走密码验证（跳过邮箱验证码）",
     "password": "验证密码",
     "totp": "验证 2FA",
     "web_session": "验证网页会话",
@@ -261,6 +303,14 @@ class AccountReloginService:
                         raise ReloginError("token_missing")
                     if result.email.strip().lower() != item.email:
                         raise ReloginError("identity_mismatch")
+                    # OAuth 授权被上游 step-up 挡住（2026-11 起部分账号被强制邮箱
+                    # 重验证/补手机号）且本次没拿到 RT 时，用库内既有 RT 走
+                    # refresh_token grant 轮换新凭据——这是 account_refresh 日常
+                    # 在跑的同一接口，不需要任何验证码。RT 是轮换式的：成功响应
+                    # 携带新 RT，调用方必须回写（_persist_result 只在拿到新 RT
+                    # 时才覆盖库内值，恰好满足这个约束）。
+                    if not result.refresh_token and self.session_factory:
+                        await self._rotate_stored_rt_into_result(result, item.email, proxy)
                     warning = result.warning
                     for secret in (
                         record.get("password"),
@@ -485,6 +535,9 @@ class AccountReloginService:
             if len(accounts) > 1:
                 raise JobError(409, "本地存在多个相同邮箱，请先在账号管理中去重")
             account = accounts[0] if accounts else None
+            totp_written = False
+            totp_conflict = False
+            password_written = False
             if account is None:
                 account = Account(phone=f"relogin_{uuid4().hex[:20]}", email=email)
                 db.add(account)
@@ -499,6 +552,44 @@ class AccountReloginService:
                 account.user_id = result.user_id
             if result.plan_type:
                 account.plan_type = result.plan_type
+            # 把本次重登实际使用的 TOTP 密钥回写。
+            #
+            # 为什么必须写：重登时用户手输（或从任务里带）的 2FA 密钥，如果不落库，
+            # 下次重登/自动刷新仍然需要人工再输一遍，等于每次都在重复劳动；
+            # 更糟的是自动重登队列只挑「本地有 totp_secret」的账号，
+            # 不回写会让这些账号永远进不了自动队列。
+            #
+            # 安全边界（三条都要守）：
+            #   1. 只写 Base32 合法值，避免把误输入的密码/验证码当密钥存进去；
+            #   2. 库里已有不同密钥时不静默覆盖——那通常意味着账号换绑了 2FA，
+            #      需要人工确认，覆盖掉会导致后续所有登录失败；
+            #   3. 空值不写，绝不清空已有密钥。
+            incoming_totp = _normalize_totp_secret(result.totp_secret)
+            if incoming_totp:
+                current_totp = _normalize_totp_secret(account.totp_secret)
+                if not current_totp:
+                    account.totp_secret = incoming_totp
+                    totp_written = True
+                elif current_totp != incoming_totp:
+                    # 冲突：保留库里的，并在日志留下线索供人工核对。
+                    totp_conflict = True
+                    LOGGER.warning(
+                        "Relogin TOTP secret differs from stored value; kept stored one"
+                    )
+            # 把本次重登实际使用的密码回写。
+            #
+            # 只有协议层确认 password/verify 通过时，result.password 才是非空的
+            # （见 account_relogin_protocol.run()），所以这里不需要再判一次对错——
+            # 拿到值就说明它是能登录的那个密码。
+            #
+            # 为什么必须写：账号改过密码后，库里留的还是旧密码，
+            # 后续重登/自动重登全部会失败在 password 阶段，而且看起来像「被风控」。
+            #
+            # 边界：空值不写，绝不清空已有密码。
+            incoming_password = str(result.password or "").strip()
+            if incoming_password:
+                account.password = incoming_password
+                password_written = True
             # 刷新状态反映「是否已拥有 RT」，而不是「本次是否拿到 RT」：
             # 只更新了 AT 时，账号仍然具备自动续期能力，不该被打回 pending。
             account.oauth_refresh_status = (
@@ -509,6 +600,19 @@ class AccountReloginService:
             db.flush()
             account_id = account.id
             db.commit()
+            if totp_written:
+                LOGGER.info(
+                    "Relogin persisted 2FA secret for account_id=%s", account_id
+                )
+            elif totp_conflict:
+                LOGGER.warning(
+                    "Relogin 2FA secret conflict kept stored value; account_id=%s",
+                    account_id,
+                )
+            if password_written:
+                LOGGER.info(
+                    "Relogin persisted password for account_id=%s", account_id
+                )
         except JobError:
             raise
         except Exception as error:
@@ -519,6 +623,94 @@ class AccountReloginService:
             )
             raise JobError(500, "保存凭据失败，未提交账号修改") from None
         return account_id
+
+    async def _rotate_stored_rt_into_result(self, result: ReloginResult, email: str, proxy: str) -> None:
+        """本次只拿到 AT 时，用库内既有 RT 轮换出新 AT+RT 补全凭据。
+
+        背景（2026-11）：上游对 Codex 授权加了 step-up（部分账号被强制邮箱
+        重验证/补手机号），纯协议拿不到新 RT；但库里已有有效 RT 的账号本来
+        就能自动续期——用 refresh_token grant 轮换出一组全新凭据既满足
+        「能拿到的要拿到 AT+RT」，也顺带换掉渐老的 AT。
+        查询/轮换失败都只降级为 AT-only 结果，绝不拖垮登录成功本身。
+        """
+        db = self.session_factory()
+        try:
+            stored_rt = str(
+                db.scalar(
+                    select(Account.refresh_token).where(func.lower(Account.email) == email)
+                )
+                or ""
+            ).strip()
+        finally:
+            db.close()
+        if not stored_rt:
+            return
+        try:
+            tokens = await self._rotate_stored_rt(stored_rt, proxy)
+        except Exception as error:  # noqa: BLE001 - 轮换失败只降级
+            LOGGER.warning(
+                "Relogin RT rotation failed; error_type=%s", type(error).__name__
+            )
+            detail = str(error)
+            if "invalid_refresh_token" in detail or "invalid_grant" in detail:
+                # RT 已失效（过期/被吊销/被其他会话轮换）：原文本「无法自动续期」
+                # 是准确的，追加失效原因供人排查。
+                note = "库内 RT 已失效（上游拒绝轮换）"
+                if note not in result.warning:
+                    result.warning = (result.warning + ("；" if result.warning else "") + note)
+            else:
+                # 临时失败（网络/限流等）：库内 RT 未被本次操作动过，续期不受影响。
+                note = "库内既有 RT 已保留，自动续期不受影响"
+                if "凭据不完整，无法自动续期" in result.warning:
+                    result.warning = result.warning.replace("凭据不完整，无法自动续期", note)
+                elif note not in result.warning:
+                    result.warning = (result.warning + ("；" if result.warning else "") + note)
+            return
+        result.access_token = tokens["access_token"]
+        result.refresh_token = tokens["refresh_token"]
+        result.id_token = tokens["id_token"]
+        result.token_source = "rt_refresh"
+        result.credential_completeness = "complete" if result.id_token else "partial"
+        result.warning = "OAuth 授权被上游验证要求挡住；已用库内 RT 轮换出新 AT+RT（完整凭据）"
+
+    async def _rotate_stored_rt(self, refresh_token: str, proxy: str) -> dict[str, str]:
+        """refresh_token grant：换新 AT/RT/IDT。调用形态对齐 account_refresh。"""
+        from curl_cffi.requests import AsyncSession
+
+        async with AsyncSession(impersonate="safari", proxy=proxy or None, trust_env=False) as session:
+            response = await session.request(
+                "POST",
+                RT_REFRESH_URL,
+                headers={"Accept": "application/json"},
+                json={
+                    "grant_type": "refresh_token",
+                    "client_id": CLIENT_ID,
+                    "refresh_token": refresh_token,
+                },
+                timeout=30,
+            )
+        if response.status_code != 200:
+            # 只取错误码/类型，不透传上游 message 原文。
+            detail = ""
+            try:
+                err = response.json().get("error", {})
+                if isinstance(err, dict):
+                    detail = str(err.get("code") or err.get("type") or "")
+            except Exception:  # noqa: BLE001
+                detail = ""
+            raise RTRefreshError(f"HTTP {response.status_code}{': ' + detail if detail else ''}")
+        try:
+            data = response.json()
+        except (TypeError, ValueError) as error:
+            raise RTRefreshError("non-json response") from None
+        if not isinstance(data, dict):
+            raise RTRefreshError("unexpected response shape")
+        access = str(data.get("access_token") or "").strip()
+        refresh = str(data.get("refresh_token") or "").strip()
+        id_token = str(data.get("id_token") or "").strip()
+        if not access or not refresh:
+            raise RTRefreshError("missing tokens in response")
+        return {"access_token": access, "refresh_token": refresh, "id_token": id_token}
 
     async def shutdown(self) -> None:
         for job_id in list(self._tasks):

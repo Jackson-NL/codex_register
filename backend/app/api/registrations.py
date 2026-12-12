@@ -14,6 +14,11 @@ from ..services.registrations import RegistrationService
 
 router = APIRouter()
 
+# 只有这些状态表示 worker 仍持有该记录，删掉会让后台任务失去轨迹，故先拒绝。
+# 真实取值见 models.Registration.status 注释（running/completed/canceled），
+# 历史数据里另有 failed / success，都属于可删的终止态。
+_RUNNING_STATUSES = {"running", "pending", "queued", "canceling"}
+
 # 由 main.py lifespan 注入单例
 SERVICE: RegistrationService | None = None
 
@@ -100,6 +105,88 @@ def clear_registration_logs(registration_id: int):
     if not get_service().clear_logs(registration_id):
         raise HTTPException(404, "注册任务不存在")
     return {"ok": True, "registration_id": registration_id, "cleared": True}
+
+
+@router.post("/batch-delete")
+def batch_delete_registrations(payload: dict, db: Session = Depends(get_db)):
+    """批量删除注册记录。
+
+    放在 /{registration_id} 之前定义会被 FastAPI 按声明顺序匹配，
+    这里用独立路径 batch-delete，避免与 "delete" 之类字符串 id 冲突。
+
+    只删注册记录本身，不动 accounts（账号是产物，删记录不该连带删号）。
+    正在运行的任务直接拒绝，必须先 cancel，防止删掉还在跑的 worker 记录。
+    """
+    ids = payload.get("ids") or []
+    if not isinstance(ids, list) or not ids:
+        raise HTTPException(400, "ids 不能为空")
+
+    clean: list[int] = []
+    for raw in ids:
+        try:
+            clean.append(int(raw))
+        except (TypeError, ValueError):
+            continue
+    if not clean:
+        raise HTTPException(400, "ids 中没有合法整数")
+
+    rows = db.query(Registration).filter(Registration.id.in_(clean)).all()
+    if not rows:
+        raise HTTPException(404, "注册任务不存在")
+
+    running = [r.id for r in rows if r.status in _RUNNING_STATUSES]
+    if running:
+        raise HTTPException(
+            409,
+            f"以下任务仍在运行，请先取消：{', '.join(str(i) for i in running)}",
+        )
+
+    removed_ids: list[int] = []
+    for row in rows:
+        removed_ids.append(row.id)
+        db.delete(row)
+    db.commit()
+
+    # 顺带清日志缓存与调试产物（失败不影响删除结果）
+    for rid in removed_ids:
+        try:
+            get_service().clear_logs(rid)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from ..services.debug_capture import clear_debug_capture
+
+            clear_debug_capture(rid)
+        except Exception:  # noqa: BLE001
+            pass
+
+    return {"ok": True, "count": len(removed_ids), "ids": removed_ids}
+
+
+@router.delete("/{registration_id}")
+def delete_registration(registration_id: int, db: Session = Depends(get_db)):
+    """删除单条注册记录。不动 accounts。"""
+    reg = db.get(Registration, registration_id)
+    if not reg:
+        raise HTTPException(404, "注册任务不存在")
+    if reg.status in _RUNNING_STATUSES:
+        raise HTTPException(409, "任务仍在运行，请先取消再删除")
+
+    db.delete(reg)
+    db.commit()
+
+    try:
+        get_service().clear_logs(registration_id)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from ..services.debug_capture import clear_debug_capture
+
+        clear_debug_capture(registration_id)
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {"ok": True, "registration_id": registration_id, "deleted": True}
 
 
 @router.get("/{registration_id}/debug/screenshot")

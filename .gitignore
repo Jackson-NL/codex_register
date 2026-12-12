@@ -15,7 +15,16 @@ frontend/dist/
 debug_*.png
 debug_*.html
 *.bak_*
+# 临时探针脚本（.runtime/ 下大量 _xxx.py）。
+# ★ 必须白名单包入口：Python 包入口固定叫 __init__.py / __main__.py，同样以 _ 开头，
+#   被 _*.py 一并吞掉会让整个包无法入库。实测（2026-11-16）后果：
+#     worker/__init__.py + worker/__main__.py 从未入库 → clone 后 `python -m worker`
+#       报 No module named worker，Go 网关（gateway/cmd/gateway/main.go:54）拉不起 worker；
+#     services/protocol/__init__.py 被吞 → 包目录只剩一个 __init__.py 进不了库。
+#   负向规则不能重新包含「父目录已被排除」的文件，这里父目录未被排除，故生效。
 _*.py
+!**/__init__.py
+!**/__main__.py
 _*.txt
 mail_dump.json
 
@@ -55,6 +64,7 @@ profile-*/
 # IDE / misc
 .omx/
 .workbuddy/
+.omc/
 
 # Logs
 *.log
@@ -77,3 +87,20 @@ repo-analysis/
 
 # 未使用的占位图标(2026-10-18 移除)
 reddot.png
+
+# ── Docker 离线构建资源（体积巨大，绝不入库）───────────────────────
+# vendor/ 里是 Camoufox 浏览器包（1.21GB）+ geoip mmdb（116MB）+ fpgen 模型。
+# GitHub 单文件上限 100MB，提交会被直接拒绝，且会长时间卡住推送。
+# 这些文件靠 scripts/install_camoufox_zip.py + Dockerfile 在构建期处理；
+# 需要复现时按 docs/DOCKER.md 自行下载到 vendor/。
+vendor/*.zip
+vendor/geoip/
+vendor/fpgen-data/
+vendor/camoufox-*/
+# 但保留占位说明，让 clone 后目录结构和文档都在
+!vendor/README.txt
+!vendor/.gitkeep
+
+# Sentinel V8 sandbox runtime residue
+sentinel_assets/_ready.txt
+sentinel_assets/_stderr.txt

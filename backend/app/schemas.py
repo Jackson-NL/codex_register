@@ -28,6 +28,15 @@ class Sub2APIUploadSummary(BaseModel):
     last_error: str = ""
 
 
+class ChatGPT2APIUploadSummary(BaseModel):
+    """账号列表里的 ChatGPT2API 上传概览（单实例、不含 token 明文）。"""
+
+    status: str = "not_uploaded"  # not_uploaded | uploaded | up_to_date | replaced | token_error | error
+    last_error: str = ""
+    token_preview: str = ""
+    uploaded_at: datetime | None = None
+
+
 class AccountOut(OrmModel):
     id: int
     phone: str
@@ -66,6 +75,8 @@ class AccountOut(OrmModel):
     oauth_block_reason: str = ""
     # Sub2API 上传概览（本地持久化状态，非远端实时拉取）
     sub2api_upload_summary: Sub2APIUploadSummary | None = None
+    # ChatGPT2API（gptGrok2api）上传概览（本地持久化状态，非远端实时拉取）
+    chatgpt2api_upload_summary: ChatGPT2APIUploadSummary | None = None
 
 
 class AccountDetail(AccountOut):
@@ -158,8 +169,21 @@ class Sub2APIUploadStatusOut(OrmModel):
     updated_at: datetime
 
 
-class Sub2APIUploadStatusSyncBody(BaseModel):
-    group_ids: list[int] = Field(min_length=1)
+class ChatGPT2APIUploadStatusOut(OrmModel):
+    """account_chatgpt2api_uploads 单行状态（token 只保存远端格式的脱敏 preview）。"""
+
+    id: int
+    account_id: int
+    email: str = ""
+    status: str
+    token_preview: str = ""
+    remote_status: str = ""
+    last_error: str = ""
+    uploaded_at: datetime | None = None
+    verified_at: datetime | None = None
+    created_at: datetime
+    updated_at: datetime
+
 
 
 class TaskCreate(BaseModel):
@@ -228,6 +252,10 @@ class SettingsOut(BaseModel):
     sub2api_proxy: str = ""
     sub2api_has_admin_api_key: bool = False
     sub2api_has_jwt: bool = False
+    chatgpt2api_base_url: str = ""
+    chatgpt2api_timeout: float = 30
+    chatgpt2api_proxy: str = ""
+    chatgpt2api_has_admin_key: bool = False
 
 
 class SettingsUpdate(BaseModel):

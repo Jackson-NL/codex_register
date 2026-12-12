@@ -81,6 +81,10 @@ def get_settings():
         sub2api_proxy_effective=resolve_sub2api_proxy(),
         sub2api_has_admin_api_key=bool(settings.sub2api_admin_api_key),
         sub2api_has_jwt=bool(settings.sub2api_jwt),
+        chatgpt2api_base_url=settings.chatgpt2api_base_url,
+        chatgpt2api_timeout=settings.chatgpt2api_timeout,
+        chatgpt2api_proxy=settings.chatgpt2api_proxy,
+        chatgpt2api_has_admin_key=bool(settings.chatgpt2api_admin_key),
     )
 
 
@@ -145,6 +149,21 @@ def update_settings(payload: dict):
         if value is not None and value != "" and value != "••••••••":
             setattr(settings, field, value)
             _persist_env(field, value)
+    for field in ("chatgpt2api_base_url", "chatgpt2api_timeout"):
+        value = payload.get(field)
+        if value is not None and value != "":
+            setattr(settings, field, value)
+            _persist_env(field, value)
+    # 直连/代理都可以显式清空，不能走 != "" 分支。
+    if "chatgpt2api_proxy" in payload and payload["chatgpt2api_proxy"] is not None:
+        value = str(payload["chatgpt2api_proxy"]).strip()
+        setattr(settings, "chatgpt2api_proxy", value)
+        _persist_env("chatgpt2api_proxy", value)
+    if "chatgpt2api_admin_key" in payload:
+        value = payload["chatgpt2api_admin_key"]
+        if value is not None and value != "" and value != "••••••••":
+            setattr(settings, "chatgpt2api_admin_key", value)
+            _persist_env("chatgpt2api_admin_key", value)
     return get_settings()
 
 

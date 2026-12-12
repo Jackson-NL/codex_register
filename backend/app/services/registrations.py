@@ -291,7 +291,6 @@ class RegistrationService:
         db = SessionLocal()
         lines = self._ensure_log_buffer(reg_id)
         profile_path = ""
-        profile_persisted = False
         src_token = None
         target_token = None
         if manage_log_context:
@@ -320,7 +319,10 @@ class RegistrationService:
             else:
                 emit_log("[system] 创建临时邮箱…")
             sms = SmsbowerClient()
-            # 为每个注册任务创建独立持久 profile，后续 OAuth 可复用同一浏览器环境
+            # 临时 profile：注册期间需要一个 user_data_dir 承载浏览器上下文，
+            # 但**注册结束就删**，不再写进账号表、也不再保留给后续 OAuth 复用。
+            # 曾经的持久 profile 设计已废弃：96% 的历史 profile 目录早已不存在，
+            # 账号表里只剩一个失效路径字符串，「已绑定」标记纯属误导。
             profile_path = make_profile_path(f"reg_{reg_id}")
             draft = json.loads(reg.result_json) if reg.result_json else {}
             preset_password = str(draft.get("temp_email_password") or gen_password())
@@ -385,9 +387,10 @@ class RegistrationService:
                 totp_secret=result.get("totp_secret", ""),
                 phone=placeholder_phone,  # phone 列 unique；邮箱注册账号使用注册专用占位值
                 proxy=reg.proxy,
-                profile_path=profile_path,
-                profile_source="registration",
-                profile_last_used_at=utcnow(),
+                # profile 不再入库：注册用的 profile 是临时目录，任务结束即删除。
+                # 保留空串，账号管理里也就不会再有「已绑定/缺失」这种误导标记。
+                profile_path="",
+                profile_source="ephemeral",
                 # 邮箱来源随 Registration 落库复制；旧记录缺字段时按 Gmail 订单兜底判定
                 mail_provider=(getattr(reg, "mail_provider", "") or "").strip()
                 or resolve_registration_mail_provider(reg.gmail_alias, reg.gmail_mail_id),
@@ -412,7 +415,6 @@ class RegistrationService:
             reg.result_json = json.dumps(gmail_draft, ensure_ascii=False)
             reg.finished_at = utcnow()
             db.commit()
-            profile_persisted = True
             emit_log(f"[registration:{reg_id}] 成功 account_id={account.id} email={account.email} totp={bool(account.totp_secret)}")
             if account.warmup_until:
                 emit_log(f"[system] 账号已写入账号管理，进入冷却期至 {account.warmup_until.isoformat()}Z；冷却期内跳过远端健康检查")
@@ -530,7 +532,10 @@ class RegistrationService:
             except Exception:
                 db.rollback()
         finally:
-            if profile_path and not profile_persisted:
+            # 临时 profile 用完即删：成功、失败、取消都要清掉。
+            # 以前只在「没入库」时删，成功路径会留下几十 MB 的 Firefox 目录；
+            # 既然不再复用，就没有任何理由保留。
+            if profile_path:
                 try:
                     remove_profile_tree(profile_path)
                 except (OSError, ValueError):

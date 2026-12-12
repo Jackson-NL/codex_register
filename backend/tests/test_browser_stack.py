@@ -36,15 +36,57 @@ def test_env_applies_locale_screen_viewport_on_persistent_profile():
         env=ENV,
     )
 
-    assert options["locale"] == "en-GB"
+    # locale 是列表（首项 navigator.language，其余进 navigator.languages）。
+    # 真实浏览器从不只报一种语言，单值本身就是可聚类特征。
+    assert options["locale"] == ["en-GB", "en"]
+    # 窗口：screen 从**真实主流分辨率池**挑，window 由 screen 反推上限。
+    #
+    # ★ 2026-11-13 变更 ★ 旧断言是 `screen == viewport == 1440x900` 且
+    # `window == (1440, 985)`，那正是 bug 源头：screen 报成 viewport 同尺寸，
+    # 而 window 是 viewport+85，于是 outer(985) > screen.height(900) —— 物理不可能。
+    # DB registrations 实测 23%(67/284) 命中该组合。新语义：
+    #   screen.width  ≥ viewport.width
+    #   screen.height ≥ viewport.height + CHROME_HEIGHT   （窗口要放得下）
+    #   window       = (min(viewport_w, screen_w), min(viewport_h+85, screen_h))
+    # 即 outer 恒 ≤ screen。
     screen = options["screen"]
-    # 只约束下限：保证 screen >= viewport（真实窗口化形态），精确锁死会让
-    # browserforge 指纹/头生成器无解
-    assert screen.min_width == 1440 and screen.min_height == 900
-    assert screen.max_width is None and screen.max_height is None
-    # 持久化路径：context 级参数直接进 launch_persistent_context
-    assert options["viewport"] == {"width": 1440, "height": 900}
-    assert options["device_scale_factor"] == 2.0
+    assert screen.min_width == screen.max_width
+    assert screen.min_height == screen.max_height
+    scr_w, scr_h = screen.min_width, screen.min_height
+    window_w, window_h = options["window"]
+    chrome = window_h - ENV["viewport"]["height"]
+    assert scr_w >= ENV["viewport"]["width"], "screen 必须至少与视口同宽"
+    assert scr_h >= ENV["viewport"]["height"] + browser_stack.CHROME_HEIGHT, (
+        "screen 高度必须容得下 视口+chrome，否则窗口会被裁成 outer>screen"
+    )
+    assert window_w <= scr_w and window_h <= scr_h, "outer 绝不能大于 screen"
+    assert chrome >= 60, f"chrome 高度 {chrome}px 太小，会被识别为 headless 无边框"
+    # window 宽高都必须显式给出，且等于上面推导值
+    assert options["window"] == (window_w, window_h)
+    # 这两个必须缺席，否则 outer 会退回「screen 高 − 48」的垃圾值
+    assert "viewport" not in options
+    assert "device_scale_factor" not in options
+    # 历史教训（逐条都有实测数据）：
+    #   2026-11-08：
+    #     1) 只传 Screen(min_width=...) → Camoufox 随机放大 screen（1366x768
+    #        跑成 2560x1440，"1080p 视口在 4K 屏上"）。
+    #     2) viewport/dsf 各自随机 → 与视口不联动。
+    #     3) no_viewport=True → headful 下 outer 变成 158x26（比 inner 还小）。
+    #   2026-11-09（容器 + Xvfb 专项）：
+    #     4) 同时传 viewport={w,h} 和 dsf=1.0 → Playwright 在持久化 context 下
+    #        钉死 inner，但 headless 的 outer 由 Gecko 按「screen 高 − 48」独立
+    #        估算，两者不联动 → 出现物理上不可能的 outer < inner：
+    #          inner=[1920,1080] outer=[1920,1032]
+    #          inner=[1600,900]  outer=[1440,852]
+    #        容器内 0/6 合法；宿主机 Windows 5/5 合法（有真实 WM 协商边框）。
+    #     5) 正解：只传 window=(w, h+85)，**不传 viewport、不传 dsf**。
+    #        Gecko 自己按「window 高 − chrome」推导 inner，天然 outer > inner。
+    #        dsf 由 Camoufox 指纹内部按 OS 决定（OS 已收敛 windows、主值 1.0），
+    #        外部再锁会与 null viewport 冲突：
+    #          "deviceScaleFactor" option is not supported with null viewport
+    #   2026-11-13（screen 池修正，见下）：
+    #     6) screen 曾经只有 4 个高分屏，挑不到就兜底成 viewport 同尺寸，而
+    #        window 仍是 viewport+85 → outer > screen（物理不可能，实测 23%）。
     assert options["persistent_context"] is True
     # timezone 必须显式传：实测 Camoufox 的 geoip 只按出口 IP 伪装经纬度/WebRTC，
     # 算出 Asia/Tokyo 却不写进运行时（Intl 仍返回本机 Asia/Shanghai），
@@ -60,7 +102,8 @@ def test_env_skips_context_only_kwargs_for_temporary_profile():
         env=ENV,
     )
 
-    assert options["locale"] == "en-GB"
+    assert options["locale"] == ["en-GB", "en"]
+    # screen 是 Camoufox 原生参数，两种路径都传（引擎内消费）
     assert "screen" in options
     # 非持久化：launch() 不接受 context 级参数，viewport/dsf 留给 new_context()
     assert "viewport" not in options
@@ -278,15 +321,20 @@ def test_build_launch_options_uses_single_os_source_from_env():
 def test_build_launch_options_actually_passes_block_webrtc():
     """形参 block_webrtc 必须进 options：历史上它被接收后直接丢弃，形同虚设。
 
-    默认 False —— 保留 RTCPeerConnection（真实 Firefox 一定有），公网地址交给
-    geoip 伪造；显式 True 才彻底关掉。
+    默认 True（对齐 SunnyRegister）—— headless 下暴露真实 ICE 会让代理白搭，
+    风险高于 "typeof RTCPeerConnection === 'undefined'" 这点可检测性。
+    显式传 False 才保留 RTCPeerConnection。
     """
     default = browser_stack.build_launch_options("http://127.0.0.1:7890", "D:/p/x", headless=True, env=None)
-    assert default["block_webrtc"] is False
+    assert default["block_webrtc"] is True
     blocked = browser_stack.build_launch_options(
         "http://127.0.0.1:7890", "D:/p/x", headless=True, env=None, block_webrtc=True
     )
     assert blocked["block_webrtc"] is True
+    allowed = browser_stack.build_launch_options(
+        "http://127.0.0.1:7890", "D:/p/x", headless=True, env=None, block_webrtc=False
+    )
+    assert allowed["block_webrtc"] is False
 
 
 def test_viewport_pool_follows_market_share_weights():
@@ -313,41 +361,51 @@ def test_viewport_pool_follows_market_share_weights():
     assert top3 > 0.35, f"前三分辨率合计应 ~45%: {top3:.3f}"
 
 
-def test_os_distribution_skews_windows():
-    """os 按桌面市场份额加权：Windows 应显著多数，但不能是单一值。"""
-    draws = [browser_stack.random_environment("JP")["os"] for _ in range(2000)]
-    windows_share = draws.count("windows") / len(draws)
-    assert 0.65 < windows_share < 0.90, f"Windows 占比应 ~78%: {windows_share:.3f}"
-    assert "macos" in draws
+def test_os_is_pinned_to_windows():
+    """os 收敛为 windows 单一值。
+
+    此前 windows 78% / macos 22%，但 dsf 固定 1.0 后，「macOS + dpr=1」
+    是稀有组合（真实 Mac 几乎全是 Retina dpr=2），而 headless 下的 webgl
+    renderer 又会随机落到 AMD Radeon HD 3200 这类 2008 年集显，
+    配上 macOS 更不合理。收敛到 windows 让平台/显卡/缩放三者自洽。
+    """
+    draws = {browser_stack.random_environment("JP")["os"] for _ in range(500)}
+    assert draws == {"windows"}, f"os 应恒为 windows，实测出现 {draws}"
 
 
-def test_dsf_distribution_skews_common_scaling():
-    """dsf 按 os 条件加权：Windows 以 1.0(100% 缩放)为主，macOS 以 2.0(Retina)为主。"""
-    windows: list[float] = []
-    macos: list[float] = []
-    for _ in range(1500):
-        env = browser_stack.random_environment("JP")
-        (macos if env["os"] == "macos" else windows).append(env["device_scale_factor"])
-    win_flat = sum(1 for d in windows if d == 1.0) / max(1, len(windows))
-    assert win_flat > 0.5, f"Windows 1.0 应 ~72%: {win_flat:.3f}"
-    macos_retina = sum(1 for d in macos if d == 2.0) / max(1, len(macos))
-    assert macos_retina > 0.5, f"macOS 2.0 应 ~90%: {macos_retina:.3f}"
+def test_dsf_is_pinned_to_one():
+    """dsf 固定 1.0。
+
+    screen 已按 viewport 同尺寸锁死，再让 dsf 随机 1.5/2.0 会让「计划值」与
+    「运行时实际值」脱节——实测 Camoufox 在 screen 锁死时 dpr 恒为 1.0，
+    计划写 1.5 只会让日志骗人，排查时误判成"dsf 没生效"。
+    """
+    values = {browser_stack.random_environment("JP")["device_scale_factor"]
+              for _ in range(500)}
+    assert values == {1.0}, f"dsf 应恒为 1.0，实测出现 {values}"
 
 
-def test_macos_viewport_pool_excludes_4k():
-    """macOS 不抽 3840x2160：Retina Mac 配 8K 显示器真实占比 ~0.01%，
-    抽中即产生稀有组合；4K 留给 Windows（dpr=1 的 4K 屏是常见形态）。"""
-    for _ in range(300):
-        env = browser_stack.random_environment("JP")
-        if env["os"] == "macos":
-            assert (env["viewport"]["width"], env["viewport"]["height"]) != (3840, 2160)
-    assert (3840, 2160) in browser_stack.VIEWPORTS  # Windows 侧仍可抽到
-    assert (3840, 2160) not in browser_stack.VIEWPORTS_MACOS
+def test_viewport_pool_has_only_mainstream_resolutions():
+    """视口池只允许主流桌面分辨率。
+
+    2026-11-08 实测：池里放 (1280,800) 这类非主流值时，Camoufox 走
+    Screen(min==max) 找不到对应录像，会就近取整成 1366x800，
+    于是计划 viewport 与运行时 screen 不自洽（inner/screen 关系突然错位）。
+    这类值收益极低、风险极高，池子里必须一个都不留。
+    """
+    forbidden = {
+        (1280, 800), (1360, 768), (1152, 864),
+        (1280, 960), (1280, 1024), (3840, 2160),
+        (2560, 1600), (2048, 1152),
+    }
+    pool = set(browser_stack.VIEWPORTS)
+    overlap = pool & forbidden
+    assert not overlap, f"池里仍有非主流分辨率 {overlap}"
+    # 主流主力必须在池内
+    for must in ((1920, 1080), (1366, 768), (1536, 864)):
+        assert must in pool, f"{must} 应保留"
 
 
-# ------------------------------------------------------------------
-# 鼠标轨迹剖面：拟人化运动学（过冲修正/步数随距离缩放/视口内/可复现）
-# ------------------------------------------------------------------
 
 def test_plan_mouse_path_scales_steps_with_distance():
     """步数必须随距离缩放：旧版固定 3-6 步，远近距离同形态是可聚类信号。"""
@@ -407,3 +465,124 @@ def test_plan_mouse_path_variable_profile_has_mid_pause():
         if delays[-1] > delays[-2] * 1.8:
             pauses += 1
     assert pauses >= 40, f"多数变速手势应带停顿: {pauses}/80"
+
+
+def test_fingerprint_geometry_never_reports_impossible_outer_exceeding_screen():
+    """回归：outer 绝不能大于 screen —— 物理不可能，反欺诈一行 JS 可测。
+
+    2026-11-13 定位的缺陷：screen 池只有 4 个高分屏，`_screen_for_viewport()`
+    挑不到可容纳的组合时兜底返回 viewport 同尺寸，而 `window` 仍取
+    viewport+CHROME_HEIGHT，于是造出
+        viewport=1920x1080 screen=1920x1080 outer=1920x1165
+    DB registrations 实测 284 条可解析指纹里 **67 条（23%）** 命中该组合。
+
+    该测试遍历视口池里每一个分辨率 × 多次抽样，断言三件事：
+    1. 一定能选出 screen（不返回 (0,0)）；
+    2. outer 宽高都不超过 screen；
+    3. chrome 高度落在人类区间（60~120px），否则是 headless 无边框特征。
+    """
+    rng = random.Random(20261113)
+    checked = 0
+    for viewport_w, viewport_h in browser_stack.VIEWPORT_POOL:
+        vp_w, vp_h = viewport_w
+        for _ in range(50):
+            scr_w, scr_h = browser_stack._screen_for_viewport(vp_w, vp_h, rng=rng)
+            assert (scr_w, scr_h) != (0, 0), f"viewport {vp_w}x{vp_h} 选不出 screen"
+            win_w, win_h = browser_stack._window_for_viewport(vp_w, vp_h, scr_w, scr_h)
+            assert win_w <= scr_w, f"outerWidth {win_w} > screen.width {scr_w}"
+            assert win_h <= scr_h, f"outerHeight {win_h} > screen.height {scr_h}"
+            chrome = win_h - vp_h
+            assert 60 <= chrome <= 120, f"chrome {chrome}px 不在人类区间"
+            checked += 1
+    assert checked >= 100, f"覆盖组合过少：{checked}"
+
+
+def test_viewport_pool_excludes_unrepresentable_resolutions():
+    """视口池不能包含「任何真实屏幕都装不下」的分辨率。
+
+    2560x1440 视口需要 screen 高 ≥ 1525，而主流屏最高就是 1440 —— 等于要求
+    「窗口比屏幕还高」，物理不可能。1280x720 与已移除的 1280x800 是同一个坑
+    （非主流值走 Screen(min==max) 会被 Camoufox 就近取整，inner/screen 失配）。
+    """
+    sizes = {vp for vp, _weight in browser_stack.VIEWPORT_POOL}
+    assert (2560, 1440) not in sizes
+    assert (1280, 720) not in sizes
+    assert (1280, 800) not in sizes
+    # 池里每个分辨率都必须能为某块真实屏幕选出 screen
+    for viewport_w, viewport_h in sizes:
+        scr_w, scr_h = browser_stack._screen_for_viewport(viewport_w, viewport_h)
+        assert (scr_w, scr_h) != (0, 0), f"{viewport_w}x{viewport_h} 没有可容纳的屏幕"
+
+
+def test_viewport_for_screen_fallback_returns_standard_viewport():
+    """回归（2026-12-12）：_viewport_for_screen 的兜底绝不能产出算术值。
+
+    旧实现兜底返回「屏宽 × (availHeight − chrome)」，实测产出 1366x739 /
+    1536x731 / 1440x767 这类任何真实人群占比为 0 的非标准档
+    （reg_4526 实跑 viewport=1366x739）。反欺诈侧查一次 window.innerWidth
+    即可判定非人类。修复后兜底必须降档到主流档。
+    """
+    standard = {vp for vp, _w in browser_stack.VIEWPORT_POOL}
+    # 覆盖 SCREEN_POOL 里全部屏幕 + 若干池外屏（1024x768 属于比最小标准档还小的
+    # 极端屏，允许算术兜底 —— 但正常产线屏幕池不会出现它）
+    screens = [s for s, _w in browser_stack.SCREEN_POOL]
+    screens += [(1600, 900), (1728, 1117), (1792, 1120), (2048, 1152)]
+    for scr_w, scr_h in screens:
+        for _ in range(30):
+            vw, vh = browser_stack._viewport_for_screen(scr_w, scr_h, "windows")
+            assert (vw, vh) in standard, (
+                f"screen {scr_w}x{scr_h} 兜底产出非标准视口 {vw}x{vh}"
+            )
+
+
+def test_screen_for_viewport_never_returns_narrower_than_viewport():
+    """回归（2026-12-12）：screen 宽绝不能小于 viewport 宽。
+
+    reg_4496 实测 viewport=1600x900 screen=1440x900 —— 视口比屏幕还宽，
+    window.innerWidth > screen.width 一行 JS 就能抓。本函数所有候选阶段
+    都必须满足 scr_w >= viewport_w。
+    """
+    rng = random.Random(20261212)
+    # VIEWPORT_POOL 的元素是 ((w,h), weight) 二元组，须先解包
+    for viewport, _weight in browser_stack.VIEWPORT_POOL:
+        viewport_w, viewport_h = viewport
+        for _ in range(50):
+            scr_w, scr_h = browser_stack._screen_for_viewport(
+                viewport_w, viewport_h, rng=rng
+            )
+            if (scr_w, scr_h) != (0, 0):
+                assert scr_w >= viewport_w, (
+                    f"viewport {viewport_w} 配到更窄的屏 {scr_w}x{scr_h}"
+                )
+
+
+def test_launch_options_pins_windows_dpr_to_one():
+    """回归（2026-12-12）：windows 指纹必须在 config 层钉死 dpr=1。
+
+    fpgen 的 window.devicePixelRatio 未映射到 config（fpgen.yml 明确不映射），
+    运行时 dpr 由 fpgen 抽取，120 抽实测出现 13 种值（1.25×25 / 1.5×13 / 2×5 /
+    2.5×2 / 3×1 / 1.714×2 …），其中 1.714/1.935 连 PLAUSIBLE_DPR['win'] 都不在。
+    而 SCREEN_POOL 全部按 100% 缩放选尺寸，dpr≠1 会推出物理上不存在的面板
+    （dpr=2 + 2560x1440 CSS → 5120x2880 物理）。修复：config 键钉死 1。
+    """
+    env = dict(browser_stack.random_environment("JP"))
+    options = browser_stack.build_launch_options(
+        "http://127.0.0.1:7890", "D:/p/x", headless=True, env=env
+    )
+    # config 键存在（不能走 Playwright dsf —— 持久化 context 拒收）
+    assert "device_scale_factor" not in options
+    config = options.get("config") or {}
+    assert config.get("window.devicePixelRatio") == 1, (
+        f"windows 指纹应钉死 dpr=1，实测 config={config}"
+    )
+    # strip_internal_keys 不能把 config 丢掉（它是 Camoufox 合法启动参数）
+    stripped = browser_stack.strip_internal_keys(options)
+    assert (stripped.get("config") or {}).get("window.devicePixelRatio") == 1
+
+
+def test_screen_pool_is_real_mainstream_resolutions():
+    """screen 池必须是真实主流分辨率，不能只有 4 个高分屏。"""
+    sizes = {s for s, _weight in browser_stack.SCREEN_POOL}
+    assert (1920, 1080) in sizes, "缺少绝对主力 1920x1080"
+    assert (1366, 768) in sizes, "缺少主流笔记本 1366x768"
+    assert len(sizes) >= 6, f"分辨率池过窄（{len(sizes)} 个），会产生指纹簇"

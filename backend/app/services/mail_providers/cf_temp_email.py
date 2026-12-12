@@ -85,8 +85,35 @@ class CFTempEmailProvider(MailProvider):
             address = _reserve_custom_mailbox(self.custom_pool, self.inbox_address)
             try:
                 # 记录分配前的最大邮件 ID，避免固定收件箱中的旧验证码被误用。
-                mails = await self.client.list_parsed_mails(self.inbox_jwt, limit=50)
-                cursor = max((int(item.get("id")) for item in mails if str(item.get("id", "")).isdigit()), default=0)
+                #
+                # 2026-11-10 实测：limit=50 单次响应体约 2.4MB（50 封邮件带
+                # html/text 全文），在代理链路上成功率只有 40%（5 次里
+                # 1 次 SSLError 34.7s、2 次 Timeout 60s、2 次成功）。
+                # 原实现只取一次，一旦命中失败就直接回收邮箱、整次注册报废。
+                # 改为「降级 + 多次尝试」：
+                #   limit=50（完整游标）→ 失败退 20 → 再失败退 10 → 最后 0
+                # limit=0 只探连通性，cursor 记 0（宁可让 wait_for_code
+                # 自己按 after_mail_id 过滤，也不因一次网络抖动废掉邮箱）。
+                cursor = None
+                last_exc = None
+                for attempt_limit in (50, 20, 10, 0):
+                    try:
+                        if attempt_limit <= 0:
+                            # 连通性探针：/api/settings 体积小、稳定
+                            await self.client.get_settings(self.inbox_jwt)
+                            cursor = 0
+                            break
+                        mails = await self.client.list_parsed_mails(self.inbox_jwt, limit=attempt_limit)
+                        cursor = max(
+                            (int(item.get("id")) for item in mails if str(item.get("id", "")).isdigit()),
+                            default=0,
+                        )
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        last_exc = exc
+                        continue
+                if cursor is None:
+                    raise last_exc if last_exc is not None else TempmailError("收件箱不可用")
             except Exception as exc:  # noqa: BLE001
                 # 取号阶段收件箱不可用：邮箱尚未提交给 OpenAI，可证明未消费 → 自动回收。
                 release_custom_mailbox(address, error="固定收件箱不可用")
@@ -118,11 +145,16 @@ class CFTempEmailProvider(MailProvider):
         if not jwt:
             raise MailProviderError("cf_temp_email 缺少 JWT 凭证")
         try:
+            # recipient 必须传：pool 模式下多个别名共用一个固定收件箱，
+            # 不按真实收件人过滤就会拿到别人的验证码（并发串线）。
+            # tempmail.wait_for_code 已实现按 mail["sender"/"source"] 精确匹配，
+            # 这里只是把它接上。
             return await self.client.wait_for_code(
                 jwt,
                 timeout=timeout,
                 poll_interval=poll_interval,
                 after_mail_id=identity.meta.get("after_mail_id"),
+                recipient=str(getattr(identity, "address", "") or "").strip().lower() or None,
             )
         except TempmailError as e:
             raise MailProviderError(f"cf_temp_email 等待验证码失败: {redact_error(e)}") from e

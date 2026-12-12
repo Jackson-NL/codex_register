@@ -283,6 +283,11 @@ class EmailSubmitRecoveryTests(unittest.IsolatedAsyncioTestCase):
             async def fill(self, _value):
                 return None
 
+            async def wait_for(self, **_kwargs):
+                # registrator 在提交邮箱前会显式等输入框可见（2026-11-08 加的），
+                # 桩需要提供同名协程，否则 AttributeError 会中断提交流程。
+                return None
+
         class FakePage:
             def __init__(self):
                 self.url = "https://chatgpt.com/auth/login?email=test%40example.com"

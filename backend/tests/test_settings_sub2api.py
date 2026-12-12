@@ -25,14 +25,19 @@ def test_update_settings_persists_and_clears_default_sub2api_group_ids(tmp_path,
 
 
 def test_settings_reports_effective_sub2api_proxy(tmp_path, monkeypatch):
-    """未显式配置代理时，Sub2API 出口回退到 DEFAULT_PROXY（区域准入 403 的修复点）。"""
+    """未显式配置代理时，Sub2API 出口不回退 DEFAULT_PROXY。
+
+    2026-11-08 起的行为变更：Sub2API 部署在 Cloudflare 后面，走翻墙代理会被
+    判定为异常流量直接断连（实测 RemoteProtocolError），而 Sub2API 本身国内
+    可直连。所以 sub2api_proxy 留空 = 直连，不再继承 default_proxy。
+    """
     monkeypatch.setattr(settings, "sub2api_proxy", "")
     monkeypatch.setattr(settings, "default_proxy", "http://127.0.0.1:7890")
 
     result = settings_api.get_settings()
 
     assert result.sub2api_proxy == ""
-    assert result.sub2api_proxy_effective == "http://127.0.0.1:7890"
+    assert result.sub2api_proxy_effective == ""
 
 
 def test_update_settings_persists_and_clears_sub2api_proxy(tmp_path, monkeypatch):

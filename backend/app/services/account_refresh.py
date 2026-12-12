@@ -455,7 +455,11 @@ class AccountRefreshService:
             rotated = await self._oauth_refresh(account.refresh_token, proxy, timeout)
             identity = await self._get_identity(rotated["access_token"], proxy, timeout)
         if not identity:
-            raise error or RefreshError("at_invalid_no_rt")
+            failure = error or RefreshError("at_invalid_no_rt")
+            # 失败也要落库：否则「刷新报错」只停留在任务列表里，账号状态永远显示正常。
+            # 这正是用户报的那个矛盾——9 个账号 token_revoked，面板却仍显示可用。
+            self._persist_failure(account_id, failure)
+            raise failure
 
         # 额度查询独立：失败时身份/凭据结果仍然生效（部分成功）。
         quota_error = ""
@@ -473,6 +477,42 @@ class AccountRefreshService:
             old_plan=account.plan_type,
             quota_error=quota_error,
         )
+
+    def _persist_failure(self, account_id: int, error: "RefreshError") -> None:
+        """把刷新失败如实写进账号，但只在凭据确实失效时才判为异常。
+
+        背景（用户实测）：9 个账号的 AT 被上游吊销（响应体 `code: token_revoked`），
+        但 JWT 的 exp 仍写着「有效至 11-08」——**吊销不会改写已签发 token 的 exp**。
+        因此只靠 `exp` 判断可用性，永远发现不了这类失效；必须把「刷新时被上游拒绝」
+        这个事实持久化下来，账号状态才可能与真实可用性一致。
+
+        分两类处理，避免误判：
+        - 凭据失效（upstream_401 / rt_invalid / at_invalid_no_rt / identity_mismatch）：
+          置 `unhealthy` 并记下原因，使账号进入异常口径（也会被自动重登队列扫到）。
+        - 巡检未跑通（network_error / quota_failed / challenge / upstream_error）：
+          只记录错误，**不动 status**。这类失败账号本身可能完全可用，判异常会把
+          正常账号错误地推去重登，反而烧代理、触发上游风控。
+        """
+        from ..services.account_status import ABNORMAL_STATUSES_FOR_REFRESH
+
+        fatal = str(error.code) in ABNORMAL_STATUSES_FOR_REFRESH
+        try:
+            with self._db_lock, self.session_factory() as db:
+                account = db.get(Account, account_id)
+                if account is None:
+                    return
+                account.oauth_refresh_status = "failed"
+                account.oauth_refresh_error = error.message
+                account.last_check_at = utcnow()
+                if fatal:
+                    account.status = "unhealthy"
+                db.commit()
+        except Exception as exc:  # noqa: BLE001 - 记账失败不能掩盖原始错误
+            LOGGER.error(
+                "Account refresh failure not persisted; account_id=%s error_type=%s",
+                account_id,
+                type(exc).__name__,
+            )
 
     def _persist(
         self,

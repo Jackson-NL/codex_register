@@ -39,13 +39,22 @@ SUB2API_RESPONSE_CODE_RE = re.compile(r'"code"\s*:\s*"([A-Za-z0-9_]{2,48})"')
 
 
 def resolve_sub2api_proxy(explicit: str | None = None, default_proxy: str | None = None) -> str:
-    """解析 Sub2API 出口代理：显式配置 > default_proxy 回退；direct/none 等哨兵表示直连。"""
+    """解析 Sub2API 出口代理：显式配置 > default_proxy 回退；direct/none 等哨兵表示直连。
+
+    注意（2026-11-08）：`sub2api_proxy` 为空时**不应**回退到 `default_proxy`。
+    Sub2API 部署在 Cloudflare 后面，走翻墙代理会让 CF 判定为异常流量而直接
+    断连（实测 RemoteProtocolError）；而 Sub2API 本身在国内可直连。
+    只有调用方**显式**传 default_proxy 时才回退（旧行为保留给显式场景）。
+    """
     raw = str(settings.sub2api_proxy if explicit is None else explicit).strip()
     if raw.lower() in SUB2API_DIRECT_PROXY_ALIASES:
         return ""
     if raw:
         return raw
-    return str(default_proxy if default_proxy is not None else settings.default_proxy).strip()
+    if default_proxy is None:
+        # 没有显式要求 → 直连（不继承 default_proxy）
+        return ""
+    return str(default_proxy).strip()
 
 
 def describe_sub2api_http_error(status_code: int, body: str) -> str:
@@ -70,8 +79,23 @@ class Sub2APIError(RuntimeError):
         self.fatal = fatal
 
 
+# 「错误账号」判定口径。
+#
+# 修复（2026-11-08）：旧口径里 `auth` 是裸词，会把 `oauth authorized ok`、
+# `oauth`、`authorized` 这类**正常**描述全判成错误账号——实测 3/3 误判。
+# 只会让"从 Sub2API 拉错误账号"这类按判定结果取数的功能捞进大量健康账号，
+# 进而给正常账号白跑一遍重登（有掉号风险）。
+# 现在改成：强错误词 + 必须带否定语义的上下文，`auth` 只匹配真实的鉴权失败形态。
 SUB2API_ERROR_RE = re.compile(
-    r"error|failed|invalid|expired|disabled|unauthorized|token_expired|auth|异常|错误|失败|过期|失效",
+    r"(?:^|[^a-z])error|failed|failure|invalid|expired|disabled|unauthorized"
+    r"|token_expired|token_invalid|auth_failed|auth_error|authentication failed"
+    r"|凭证失效|鉴权失败|异常|错误|失败|过期|失效|封禁|停用",
+    re.IGNORECASE,
+)
+# 明确表示"健康"的词：命中即直接判为正常账号，优先级高于上面的错误词。
+SUB2API_HEALTHY_RE = re.compile(
+    r"\b(?:ok|success|succeed|healthy|active|normal|ready|available|enabled|authorized)\b"
+    r"|正常|可用",
     re.IGNORECASE,
 )
 
@@ -233,6 +257,16 @@ def normalize_sub2api_account(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _upstream_source_extra() -> dict[str, Any]:
+    """上游来源标识：从配置读，禁止硬编码仓库名。
+
+    远端 Sub2API 会把 extra 原样落库，`source` 因此是可被枚举的指纹。
+    默认值 `web`（与原生网页注册号同值），留空则完全不发送该键。
+    """
+    name = str(getattr(settings, "upstream_source_name", "") or "").strip()
+    return {"source": name} if name else {}
+
+
 def normalize_sub2api_accounts(payload: Any) -> list[dict[str, Any]]:
     """提取列表/分页/响应 envelope 中的远端账号条目。"""
     data = payload
@@ -253,7 +287,26 @@ def normalize_sub2api_accounts(payload: Any) -> list[dict[str, Any]]:
 
 
 def is_sub2api_error_account(account: dict[str, Any]) -> bool:
-    signal = f"{account.get('status', '')} {account.get('error_text', '')}"
+    """判断远端账号是否为"错误账号"。
+
+    两级判定，健康词优先：
+      1. status/error_text 命中健康词（ok/active/normal/正常…）→ 正常
+      2. 命中错误词（error/failed/invalid/expired/401 语义…）→ 错误
+
+    为什么健康词优先：status 常被写成 `active`、error_text 常带 `oauth authorized`
+    这类**正常**描述，只看错误词会大面积误判。
+    """
+    status = str(account.get("status", "") or "")
+    error_text = str(account.get("error_text", "") or "")
+    signal = f"{status} {error_text}".strip()
+    if not signal:
+        return False
+
+    # 1. 显式健康信号优先
+    if SUB2API_HEALTHY_RE.search(signal):
+        return False
+
+    # 2. 错误信号
     return bool(SUB2API_ERROR_RE.search(signal))
 
 
@@ -644,7 +697,7 @@ def build_sub2api_account_payload(
         "type": "oauth",
         "credentials": credentials,
         "extra": {
-            "source": "openai-register",
+            **_upstream_source_extra(),
             "credential_format": "email||password||2fa",
             "credential_line": credential_line,
         },
@@ -809,7 +862,7 @@ class Sub2APIClient:
             "load_factor": normalized_concurrency,
             "update_existing": bool(update_existing),
             "extra": {
-                "source": "openai-register",
+                **_upstream_source_extra(),
                 "credential_format": "access_token",
             },
         }
@@ -1544,68 +1597,6 @@ class Sub2APIClient:
             "concurrency": concurrency,
             "upload_concurrency": upload_concurrency,
         }
-
-    async def sync_upload_status(self, db: Session, group_ids: list[int]) -> dict[str, Any]:
-        """拉取远端账号，按 email（小写）匹配本地账号，写/更新每个账号在每个目标分组的本地状态。
-
-        幂等：重复调用走 upsert，不会重复插入。返回统计 + 明细。
-        """
-        normalized_group_ids = _normalize_group_ids(group_ids)
-        remote_accounts = await self.list_accounts(normalized_group_ids)
-
-        local_accounts = list(db.scalars(select(Account)).all())
-        local_by_email: dict[str, Account] = {}
-        for account in local_accounts:
-            email = str(account.email or "").strip().lower()
-            if email:
-                local_by_email.setdefault(email, account)
-
-        remote_by_email: dict[str, dict[str, Any]] = {}
-        for remote_account in remote_accounts:
-            email = str(remote_account.get("email") or remote_account.get("name") or "").strip().lower()
-            if email:
-                remote_by_email.setdefault(email, remote_account)
-
-        group_names: dict[int, str] = {}
-        try:
-            for group in await self.list_groups():
-                group_names[int(group["id"])] = str(group.get("name") or f"分组 {group['id']}")
-        except Sub2APIError:
-            pass  # 分组名拿不到时用空串兜底，不影响状态判定
-
-        counters: dict[str, int] = {
-            "total_local": 0,
-            "matched_remote": 0,
-            "uploaded": 0,
-            "token_error": 0,
-            "remote_error": 0,
-            "not_uploaded": 0,
-            "uploaded_error": 0,
-            "group_mismatch": 0,
-        }
-        matched_local_ids: set[int] = set()
-        items: list[dict[str, Any]] = []
-
-        for account in local_accounts:
-            counters["total_local"] += 1
-            email = str(account.email or "").strip().lower()
-            remote = remote_by_email.get(email) or {}
-            if remote:
-                matched_local_ids.add(account.id)
-            for group_id in normalized_group_ids:
-                payload = classify_sub2api_upload_status(
-                    account,
-                    remote,
-                    group_id,
-                    group_name=group_names.get(group_id, ""),
-                )
-                row = upsert_account_sub2api_upload(db, account, remote, group_id, status_payload=payload)
-                counters[payload["status"]] = counters.get(payload["status"], 0) + 1
-                items.append(_serialize_upload_row(row))
-
-        counters["matched_remote"] = len(matched_local_ids)
-        return {**counters, "group_ids": normalized_group_ids, "items": items}
-
 
 def sub2api_client_from_settings(timeout: float | None = None, proxy: str | None = None) -> Sub2APIClient:
     """按后端配置构造 Sub2API 客户端。

@@ -10,13 +10,14 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, HTTPException, Query
 import httpx
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..db import SessionLocal, get_db
-from ..models import Account, AccountSub2APIUpload, HealthCheck, Registration, utcnow
-from ..schemas import AccountDetail, AccountOut, Sub2APIUploadSummary
+from ..models import Account, AccountChatGPT2ApiUpload, AccountSub2APIUpload, HealthCheck, Registration, utcnow
+from ..schemas import AccountDetail, AccountOut, ChatGPT2APIUploadSummary, Sub2APIUploadSummary
 from ..services.account_status import ABNORMAL, NORMAL, health_of, status_case
+from ..services.chatgpt2api import summarize_chatgpt2api_upload_status
 from ..services.sub2api import summarize_sub2api_upload_status
 from ..services.oauth_policy import oauth_block_reason, oauth_eligibility
 from ..services.token_utils import parse_jwt_exp
@@ -30,6 +31,31 @@ SUB2API_OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 # Limit provider pressure globally while allowing the selected countries in a
 # single OAuth attempt to compete in parallel.
 _SMSBOWER_RENT_SEMAPHORE = asyncio.Semaphore(6)
+
+
+_ACCOUNT_STR_FIELDS = (
+    "email", "phone", "status", "plan_type", "proxy", "profile_path",
+    "profile_source", "note", "tag", "oauth_refresh_status",
+    "oauth_refresh_error", "mail_provider", "access_token", "refresh_token",
+    "id_token", "password", "totp_secret", "account_id", "user_id",
+)
+
+
+def _normalize_account_strings(account):
+    """把 ORM 对象上的 NULL 字符串列补成空串（就地修改并返回同一对象）。
+
+    背景：数据库里的字符串列可能为 NULL（手工 INSERT 或早期迁移遗漏），
+    而 AccountOut 声明的是 str。Pydantic 只在「字段缺失」时套用默认值，
+    显式 NULL 会抛 ValidationError，让整个列表接口 500 —— 2026-11-08 实际
+    踩到过：8 个手工 INSERT 的账号 tag=NULL，导致 GET /api/accounts 全站 500。
+    """
+    for field in _ACCOUNT_STR_FIELDS:
+        if hasattr(account, field) and getattr(account, field) is None:
+            try:
+                setattr(account, field, "")
+            except Exception:  # noqa: BLE001
+                pass
+    return account
 
 
 def _decimal_or_none(value) -> Decimal | None:
@@ -122,8 +148,30 @@ class AccountImportBody(BaseModel):
 
 
 class AccountExportBody(BaseModel):
-    format: Literal["cpa", "sub2api"]
+    # 12 种格式对齐 session.ameng2027.xyz 的「格式转换」；转换逻辑见
+    # services/credential_convert.py。
+    format: Literal[
+        "cpa",
+        "sub2api",
+        "claude-code",
+        "claude-session",
+        "anthropic-api",
+        "cockpit",
+        "9router",
+        "codex",
+        "axonhub",
+        "codexmanager",
+        "session",
+        "portable",
+    ]
     ids: list[int]
+
+
+class ConvertInputBody(BaseModel):
+    """把任意粘贴/上传的凭据转换成目标格式（不写数据库）。"""
+
+    content: str
+    format: str = "sub2api"
 
 
 class OAuthRefreshBody(BaseModel):
@@ -412,18 +460,62 @@ def _account_sub2api_payload(account: Account) -> dict:
 
 
 def build_account_transfer_payload(accounts: list[Account], transfer_format: str) -> dict | list:
-    if transfer_format == "cpa":
-        payload = [_account_cpa_payload(account) for account in accounts]
-        return payload[0] if len(payload) == 1 else payload
-    if transfer_format == "sub2api":
-        return {
-            "exported_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-            "proxies": [],
-            "accounts": [_account_sub2api_payload(account) for account in accounts],
-            "type": "sub2api-data",
-            "version": 1,
-        }
-    raise ValueError("不支持的导出格式")
+    # 12 种格式统一交给 credential_convert，与 session.ameng2027.xyz 的
+    # 「格式转换」逐键对齐（已在真实账号上验证 12/12 结构一致）。
+    #
+    # 注意：旧的 _account_cpa_payload 会额外导出 account_password /
+    # two_factor_secret / phone_number，而目标站的 cpa 输出**不含任何密码类字段**；
+    # 且旧实现缺 chatgpt_account_id / id_token_synthetic / client_id。
+    # 因此这里不再分派给旧函数，避免两种口径并存。
+    #
+    # 但旧实现有两条真实业务规则必须保留，否则下游导入会出问题：
+    #   1. sub2api 包裹里带 type="sub2api-data" 与 version=1（下游按此识别文件类型）；
+    #   2. 有 RT 时必须回填 SUB2API_OPENAI_CLIENT_ID（否则 sub2api 无法自动刷新）。
+    from ..services.credential_convert import (
+        OUTPUT_FORMATS,
+        account_from_row,
+        convert_many,
+    )
+
+    if transfer_format not in OUTPUT_FORMATS:
+        raise ValueError("不支持的导出格式")
+    def _expiry_iso(account: Account) -> str:
+        """从 AT 的 JWT exp 解析过期时间。
+
+        数据库没有单独的过期时间字段，旧实现就是解析 JWT；
+        sub2api 靠这个判断凭据是否已过期、要不要立刻刷新，不能省。
+        """
+        exp = parse_jwt_exp(account.access_token)
+        return _datetime_iso(exp) if exp else ""
+
+    converted = [
+        account_from_row(
+            {
+                "email": account.email,
+                "access_token": account.access_token,
+                "refresh_token": account.refresh_token,
+                "id_token": account.id_token,
+                # 有 RT 时回填标准 OAuth client_id，保证下游能自动续期
+                "client_id": SUB2API_OPENAI_CLIENT_ID if account.refresh_token else "",
+                "account_id": account.account_id,
+                "chatgpt_account_id": account.account_id,
+                "user_id": account.user_id,
+                "plan_type": account.plan_type,
+                # 顶层 expires_at 与 credentials 内的同名值都来自 JWT exp，
+                # 两个都要传（account_from_row 会把 access_token_expires_at 回退到 expire_at）
+                "expires_at": _expiry_iso(account),
+                "access_token_expires_at": _expiry_iso(account),
+                "source_format": "local-db",
+            }
+        )
+        for account in accounts
+    ]
+    document = convert_many(converted, transfer_format)
+    if transfer_format == "sub2api" and isinstance(document, dict):
+        # 补回下游识别所需的类型/版本标记
+        document["type"] = "sub2api-data"
+        document["version"] = 1
+    return document
 
 
 def _unique_import_phone(db: Session, raw_phone: str, account_id: int | None = None) -> str:
@@ -506,6 +598,19 @@ def _sub2api_upload_summaries(db: Session, account_ids: list[int]) -> dict[int, 
     return out
 
 
+def _chatgpt2api_upload_summaries(db: Session, account_ids: list[int]) -> dict[int, dict]:
+    """批量计算账号的 ChatGPT2API 上传概览（单实例，每账号一行）。"""
+    out: dict[int, dict] = {}
+    if not account_ids:
+        return out
+    rows = db.scalars(
+        select(AccountChatGPT2ApiUpload).where(AccountChatGPT2ApiUpload.account_id.in_(account_ids))
+    ).all()
+    for row in rows:
+        out[row.account_id] = summarize_chatgpt2api_upload_status(row)
+    return out
+
+
 @router.get("", response_model=list[AccountOut])
 def list_accounts(
     status: str | None = None,
@@ -530,15 +635,21 @@ def list_accounts(
         qs = qs.where(Account.plan_type == plan)
     if q:
         kw = f"%{q}%"
-        qs = qs.where(or_(Account.email.like(kw), Account.phone.like(kw), Account.id.cast(str).like(kw)))
+        qs = qs.where(or_(Account.email.like(kw), Account.phone.like(kw),
+                          cast(Account.id, String).like(kw)))
     qs = qs.order_by(Account.id.desc())
     if limit is not None:
         qs = qs.limit(limit)
     accounts = db.scalars(qs).all()
     upload_summaries = _sub2api_upload_summaries(db, [a.id for a in accounts])
+    chatgpt2api_summaries = _chatgpt2api_upload_summaries(db, [a.id for a in accounts])
     out = []
     for a in accounts:
-        item = AccountOut.model_validate(a)
+        # 数据库里的字符串列可能为 NULL（例如手工 INSERT 或早期迁移遗漏），
+        # 而 AccountOut 声明的是 str，Pydantic 只在「字段缺失」时套用默认值，
+        # 显式 NULL 会直接抛 ValidationError 让整个列表接口 500。
+        # 这里统一归一化，保证任何一行脏数据都不会拖垮列表/详情。
+        item = AccountOut.model_validate(_normalize_account_strings(a))
         _apply_oauth_eligibility(item, a)
         item.has_refresh_token = bool(a.refresh_token)
         item.has_id_token = bool(a.id_token)
@@ -555,8 +666,59 @@ def list_accounts(
             item.sub2api_upload_summary = Sub2APIUploadSummary(**summary)
         else:
             item.sub2api_upload_summary = Sub2APIUploadSummary(status="not_uploaded")
+        chatgpt2api_summary = chatgpt2api_summaries.get(a.id)
+        item.chatgpt2api_upload_summary = ChatGPT2APIUploadSummary(**(chatgpt2api_summary or {}))
         out.append(item)
     return out
+
+
+@router.post("/convert-input")
+def convert_input(payload: ConvertInputBody):
+    """把任意粘贴/上传的凭据转换成目标格式，不写数据库。
+
+    与账号导出不同：这里完全以「用户给的内容」为输入，
+    支持自动识别 sub2api / claude-code / cpa / codex / axonhub / session /
+    portable / codexmanager / 9router 等已知格式，也支持 sk-ant-* 裸凭据。
+    """
+    from ..services.credential_convert import (
+        OUTPUT_FORMATS,
+        ConvertError,
+        convert_many,
+        dumps,
+        parse_input,
+    )
+
+    if payload.format not in OUTPUT_FORMATS:
+        raise HTTPException(400, f"不支持的输出格式：{payload.format}")
+    try:
+        accounts = parse_input(payload.content)
+    except ConvertError as error:
+        raise HTTPException(400, str(error)) from error
+    try:
+        document = convert_many(accounts, payload.format)
+    except ConvertError as error:
+        raise HTTPException(400, str(error)) from error
+    if payload.format == "sub2api" and isinstance(document, dict):
+        document["type"] = "sub2api-data"
+        document["version"] = 1
+    return {
+        "format": payload.format,
+        "count": len(accounts),
+        "detected": sorted({item.source_format for item in accounts}),
+        "accounts": [
+            {
+                "email": item.email,
+                "name": item.name,
+                "provider": item.provider,
+                "account_type": item.account_type,
+                "source_format": item.source_format,
+                "has_access_token": bool(item.access_token),
+                "has_refresh_token": bool(item.refresh_token),
+            }
+            for item in accounts
+        ],
+        "content": dumps(document),
+    }
 
 
 @router.post("/import")
@@ -847,7 +1009,7 @@ async def _run_codex_oauth_target(job: dict, account_id: int, payload: CodexOAut
         _oauth_stage(job, account_id, "direct", "exchange", "直接 OAuth 授权并等待 token exchange")
         token_data = await Registrator(None).oauth_from_profile(
             proxy=effective_proxy,
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             headless=payload.headless,
             email=account.email,
             password=account.password,
@@ -903,7 +1065,7 @@ async def _run_codex_oauth_target(job: dict, account_id: int, payload: CodexOAut
 
         token_data = await Registrator(client).oauth_from_profile_with_phone_attempts(
             proxy=effective_proxy,
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             rent_next_phone=rent_next_phone,
             max_phone_attempts=max_attempts,
             headless=payload.headless,
@@ -1443,7 +1605,7 @@ async def dry_run_oauth_phone_from_profile(account_id: int, payload: OAuthPhoneD
     try:
         return await Registrator(None).dry_run_oauth_phone_from_profile(
             proxy=account.proxy or "",
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             headless=payload.headless,
             test_phone=payload.test_phone,
             country_iso=payload.country_iso,
@@ -1711,7 +1873,7 @@ async def auto_oauth_phone_from_profile(account_id: int, payload: OAuthAutoPhone
     try:
         token_data = await Registrator(client).oauth_from_profile_with_phone_attempts(
             proxy=account.proxy or "",
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             rent_next_phone=rent_next_phone,
             max_phone_attempts=max_attempts,
             headless=payload.headless,
@@ -1752,7 +1914,7 @@ async def complete_oauth_phone_from_profile(account_id: int, payload: OAuthPhone
 
         token_data = await Registrator(SmsbowerClient()).oauth_from_profile_with_phone(
             proxy=account.proxy or "",
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             activation_id=payload.activation_id,
             phone=payload.phone,
             country_iso=payload.country_iso,
@@ -1785,7 +1947,7 @@ async def refresh_oauth_from_profile(account_id: int, payload: OAuthRefreshBody,
     try:
         token_data = await Registrator(None).oauth_from_profile(
             proxy=settings.oauth_proxy or account.proxy or "",
-            profile_path=account.profile_path,
+            profile_path="",  # 不复用持久 profile：registrator 现开临时目录，用完即删
             headless=payload.headless,
             email=account.email,
             password=account.password,
@@ -1836,4 +1998,35 @@ async def batch_action(payload: BatchBody, db: Session = Depends(get_db)):
             a.status = target
         db.commit()
         return {"ok": True, "count": len(accounts), "status": target}
+    if payload.action == "delete":
+        # 批量删除：逐条复用单条删除的清理口径（历史检查、Sub2API 上传记录、
+        # 解绑注册关联、profile 目录），单事务提交，避免前端 N 次往返。
+        ids = [a.id for a in accounts]
+        deleted: list[int] = []
+        profiles: list[str] = []
+        idents: list[str] = []
+        db.query(HealthCheck).filter(HealthCheck.account_id.in_(ids)).delete(synchronize_session=False)
+        db.query(AccountSub2APIUpload).filter(
+            AccountSub2APIUpload.account_id.in_(ids)
+        ).delete(synchronize_session=False)
+        db.query(Registration).filter(Registration.account_id.in_(ids)).update(
+            {"account_id": None}, synchronize_session=False
+        )
+        for a in accounts:
+            idents.append(a.email or a.phone or f"acc_{a.id}")
+            if a.profile_path:
+                profiles.append(a.profile_path)
+            db.delete(a)
+            deleted.append(a.id)
+        db.commit()
+        if profiles:
+            from ..services.profile_lifecycle import profile_has_runtime_lock, remove_profile_tree
+
+            for path in profiles:
+                try:
+                    if not profile_has_runtime_lock(path):
+                        remove_profile_tree(path)
+                except (OSError, ValueError):
+                    pass
+        return {"ok": True, "count": len(deleted), "ids": deleted, "deleted": idents}
     raise HTTPException(400, "未知批量操作")

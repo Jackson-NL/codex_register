@@ -10,7 +10,7 @@ import re
 
 from ..db import SessionLocal, get_db
 from ..models import Account, AccountSub2APIUpload
-from ..schemas import Sub2APIUploadStatusOut, Sub2APIUploadStatusSyncBody
+from ..schemas import Sub2APIUploadStatusOut
 from ..services.sub2api import (
     UPLOAD_STATUSES,
     Sub2APIClient,
@@ -283,24 +283,6 @@ def get_sub2api_upload_job(job_id: str):
     if not job:
         raise HTTPException(404, "Sub2API 上传任务不存在")
     return _upload_job_snapshot(job)
-
-
-@router.post("/upload-status/sync")
-async def sync_sub2api_upload_status(payload: Sub2APIUploadStatusSyncBody, db: Session = Depends(get_db)):
-    """拉取远端账号并按 email 匹配，写/更新本地每个账号 × 每个分组的持久化上传状态。"""
-    client = create_sub2api_client()
-    try:
-        result = await client.sync_upload_status(db, payload.group_ids)
-    except ValueError as error:
-        raise HTTPException(400, str(error)) from error
-    except Sub2APIError as error:
-        raise HTTPException(502, str(error)) from error
-    finally:
-        close = getattr(client, "aclose", None)
-        if close is not None:
-            await close()
-    db.commit()
-    return result
 
 
 @router.get("/upload-status", response_model=dict)

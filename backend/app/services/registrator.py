@@ -29,10 +29,14 @@ except Exception:  # pragma: no cover
     stop_tracing = None
 from .browser_stack import (
     build_launch_options,
+    context_options_for,
+    strip_internal_keys,
     locked_camoufox,
+    ephemeral_camoufox,
     random_pace,
     click_best,
     find_label_text,
+    ACTION_LABELS,
     random_environment,
     detect_proxy_region,
     probe_runtime_fingerprint,
@@ -462,7 +466,23 @@ CODE_INPUT_SELECTORS = [
     'input[placeholder*="code" i]',
     'input[placeholder*="verification" i]',
 ]
-SUBMIT_BUTTON_TEXT = ["Continue", "Sign up", "Create account", "注册", "创建账号", "继续"]
+SUBMIT_BUTTON_TEXT = [
+    # 英语
+    "Continue", "Sign up", "Create account",
+    # 中文
+    "注册", "创建账号", "继续",
+    # 日语 —— 2026-11-09 实测事故：locale=ja-JP 时 create-account/password 页
+    # 的提交按钮文案是「続行」，旧表里没有它，find_and_click 找不到按钮，
+    # 密码填了但提交不上去 → 页面停在 set_password → 上层等
+    # email_verification 超时 → 报「页面卡住: 等待阶段[email_verification]超时」。
+    # 截图证据（reg_stuck_email_verification_20261109_154244.png）：
+    #   「パスワードの作成」页面，按钮明确写着「続行」。
+    # browser_stack.ACTION_LABELS["continue"] 早就有这几条日语文案，
+    # 但 registrator.py 用的是本文件独立的常量，漏了日语分支。
+    "続行", "続ける", "次へ", "パスワードで続ける",
+    # 其他常见
+    "Next", "Continuer", "Weiter", "Continuar", "계속",
+]
 PHONE_FORM_SELECTOR = 'button[type="submit"][name="intent"][value="phone_number"]'
 LOCAL_CALLBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 OAUTH_PHONE_COUNTRY_NAMES = {
@@ -1023,6 +1043,7 @@ async def wait_for_phase(page, expected: str, timeout_s: float, stage: str, inte
     active_grace = float(challenge_grace_s)
     challenge_seen = False
     last_state = None
+    cf_reload_count = 0          # CF 挑战期 reload 次数（跨循环持久）
     while asyncio.get_event_loop().time() < deadline:
         state = await probe_page(page)
         last_state = state
@@ -1053,7 +1074,41 @@ async def wait_for_phase(page, expected: str, timeout_s: float, stage: str, inte
                     if is_cf:
                         raise CloudflareChallengeError(f"等待{expected}时")
                     raise OpenAIErrorPageError(f"等待{expected}时", label=_page_error_label(state))
+            emit_log(f"[diag:cf] phase={state['phase']} is_cf={is_cf} "
+                     f"reload_count={cf_reload_count} "
+                     f"deadline_set={challenge_deadline is not None}", flush=True)
             if asyncio.get_event_loop().time() < challenge_deadline:
+                # 挑战期间不能只干等 —— 必须周期性尝试解 Turnstile。
+                #
+                # 2026-11-08 实测事故：oauth/authorize 弹出 "Just a moment..."
+                # 后，wait_for_any_phase 只是 sleep 到宽限期耗尽就判失败，
+                # 一次解题动作都没做，表现为「Cloudflare 拦截」→ 白扔邮箱。
+                # 上层只在"登录页"那一步调用过 solve_turnstile，覆盖不到这里。
+                if is_cf:
+                    await asyncio.sleep(interval)
+                    # 两种手段轮流用：solve_turnstile（点 checkbox）+
+                    # page.reload（重新请求导航页）。
+                    #
+                    # 2026-11-08 实测：oauth/authorize 的 "Just a moment..."
+                    # 靠 solve_turnstile 完全不解（页面没有 checkbox，是自动挑战）；
+                    # 但在同一 URL 上 reload 一次，挑战就过了，直接落到
+                    # email-verification（title 从 "Just a moment..." 变成
+                    # "Check your inbox - OpenAI"）。实测序列：
+                    #   t=10/20/30s 均 cloudflare_challenge
+                    #   → reload → t=40s phase=email_verification ✅
+                    # 所以这里必须 reload，不能只干等或只点 checkbox。
+                    try:
+                        await solve_turnstile(page, max_wait_s=8)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if cf_reload_count < 3:
+                        cf_reload_count += 1
+                        try:
+                            await page.reload(wait_until="domcontentloaded", timeout=45000)
+                            emit_log(f"[cf] 挑战期第 {cf_reload_count} 次 reload 重试导航", flush=True)
+                        except Exception as reload_err:  # noqa: BLE001
+                            emit_log(f"[cf] reload 失败 {type(reload_err).__name__}", flush=True)
+                    continue
                 await asyncio.sleep(interval)
                 continue
             emit_log(f"[{'cf' if is_cf else 'page'}] 宽限 {active_grace:.0f}s 耗尽仍停在{('挑战页' if is_cf else '错误页')}，判定失败", flush=True)
@@ -1081,6 +1136,7 @@ async def wait_for_any_phase(page, expected_set, timeout_s: float, stage: str, i
     active_grace = float(challenge_grace_s)
     challenge_seen = False
     last_state = None
+    cf_reload_count = 0          # CF 挑战期 reload 次数
     while asyncio.get_event_loop().time() < deadline:
         state = await probe_page(page)
         last_state = state
@@ -1111,7 +1167,42 @@ async def wait_for_any_phase(page, expected_set, timeout_s: float, stage: str, i
                         raise CloudflareChallengeError(f"等待{expected}时")
                     raise OpenAIErrorPageError(f"等待{expected}时", label=_page_error_label(state))
             if asyncio.get_event_loop().time() < challenge_deadline:
+                # 挑战期间必须主动出击，不能只 sleep。
+                #
+                # 2026-11-08 实测分两层：
+                #  ① 早期 reload 有效（t=40s 恢复）；
+                #  ② 但当天 13:40 之后 authorize 页的挑战 reload 3 次也解不掉，
+                #     而同一会话直接访问 https://auth.openai.com/email-verification
+                #     是正常页（title="Your session has ended - OpenAI"）。
+                # 所以策略是「先 reload，解不掉就跳 email-verification 绕行」：
+                # 落在 authorize 这条路径本身没有价值，注册真正需要的是验证页。
                 await asyncio.sleep(interval)
+                if is_cf:
+                    cf_reload_count += 1
+                    try:
+                        await solve_turnstile(page, max_wait_s=8)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    # 只 reload，不绕行。
+                    #
+                    # 2026-11-08 13:50 实测：曾试过「reload 2 次不成就 goto
+                    # /email-verification」绕行 —— phase 确实变成 email_verification，
+                    # 但页面只有 ['Log in','Terms of Use','Privacy Policy']，
+                    # 没有 Continue with password。原因：authorize URL 里带着
+                    # 注册会话（screen_hint=signup），裸跳验证页就把注册语境丢了、
+                    # 退化成登录验证页。所以这里必须守在 authorize 上把 CF 过掉。
+                    if cf_reload_count <= 6:
+                        try:
+                            await page.reload(wait_until="domcontentloaded", timeout=45000)
+                            # reload 后给 CF 自动挑战留足执行时间：
+                            # 实测 6s 太短，放宽到 8-12s。
+                            await page.wait_for_timeout(9000)
+                            emit_log(
+                                f"[cf] 挑战期第 {cf_reload_count} 次 reload 重试导航（已等 9s）",
+                                flush=True,
+                            )
+                        except Exception as reload_err:  # noqa: BLE001
+                            emit_log(f"[cf] reload 失败 {type(reload_err).__name__}", flush=True)
                 continue
             emit_log(f"[{'cf' if is_cf else 'page'}] 宽限 {active_grace:.0f}s 耗尽仍停在{('挑战页' if is_cf else '错误页')}，判定失败", flush=True)
             if is_cf:
@@ -1697,7 +1788,33 @@ class OAuthCallbackListener:
         }
 
 
+_CLICK_DIAG: list[str] = []
+
+
 async def click_locator(locator, timeout_ms: int = 15000) -> bool:
+    # ElementHandle 没有 count()/is_visible()，走单独分支。
+    # 2026-11-08：_find_clickable_by_labels 返回的是 ElementHandle，
+    # 直接塞给原实现会在 count() 上抛异常、再在 evaluate 上失败，
+    # 表现为「已找到密码入口 → 无法点击」。
+    if hasattr(locator, "bounding_box") and not hasattr(locator, "count"):
+        try:
+            if await locator.is_visible():
+                await locator.click(timeout=timeout_ms)
+                return True
+            _CLICK_DIAG.append("is_visible=False")
+        except Exception as e:  # noqa: BLE001
+            _CLICK_DIAG.append(f"click:{type(e).__name__}:{str(e)[:120]}")
+        try:
+            return bool(await locator.evaluate(
+                """element => {
+                    if (!element || element.disabled) return false;
+                    if (element.getAttribute('aria-disabled') === 'true') return false;
+                    element.click();
+                    return true;
+                }"""
+            ))
+        except Exception:  # noqa: BLE001
+            return False
     try:
         if not await locator.count() or not await locator.is_visible():
             return False
@@ -1912,6 +2029,46 @@ async def submit_email_with_recovery(page, address: str, max_recover: int = 2) -
             current = ""
         if current != address:
             email_input = page.locator('input[type="email"]')
+            # 显式等待输入框出现：wait_spa_ready 只等 networkidle，页面若停在
+            # CF 挑战页 / 错误页 / 空壳 HTML，networkidle 照样会满足，随后
+            # fill 直接吃满 30s 超时抛 "Locator.fill: Timeout 30000ms exceeded"，
+            # 表现为「提邮箱即失败」。2026-11-08 实测 alerm/trash-karma 两次连续复现。
+            try:
+                await email_input.first.wait_for(state="visible", timeout=20000)
+            except Exception as wait_error:  # noqa: BLE001
+                diag = await page.evaluate(
+                    """
+                    () => ({
+                        url: location.href.slice(0, 200),
+                        title: (document.title || '').slice(0, 80),
+                        inputs: Array.from(document.querySelectorAll('input'))
+                            .map((el) => el.type || el.name).slice(0, 6),
+                        bodyLen: (document.body ? document.body.innerText.length : 0),
+                        head: (document.body ? document.body.innerText.slice(0, 160) : ''),
+                        cf: !!document.querySelector('#challenge-form, .cf-turnstile, [data-cf-challenge]'),
+                    })
+                    """
+                )
+                # 输入框不出现时先 reload 救一次：CF 挑战页 / 空壳 HTML 常常
+                # 靠 reload 就能恢复（与 wait_continue_with_password 里的空壳
+                # 恢复同理），比直接判失败划算。
+                if attempt < max_recover:
+                    attempt += 1
+                    emit_log(
+                        f"[email] 邮箱输入框未出现（{type(wait_error).__name__}），"
+                        f"reload 恢复 ({attempt}/{max_recover})  现场={diag}",
+                        flush=True,
+                    )
+                    try:
+                        await page.reload(wait_until="domcontentloaded", timeout=60000)
+                        await wait_spa_ready(page)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    continue
+                raise PageStuckError(
+                    "email",
+                    f"邮箱输入框未出现（{type(wait_error).__name__}）：{diag}",
+                ) from wait_error
             await human_mouse_move(page, email_input)
             await random_pace(120, 300)
             await email_input.fill(address)
@@ -1986,6 +2143,86 @@ async def probe_page_shell(page) -> dict:
         return {"ready": "unknown", "interactive": -1, "labels": [], "text": ""}
 
 
+async def _find_clickable_by_labels(page, labels: list[str]):
+    """按 textContent / value / aria-label 找可点击元素，返回 ElementHandle。
+
+    为什么不用 Playwright 的 text= 选择器（2026-11-08 实测事故）：
+    locale=ja-JP 时按钮文案是「パスワードで続ける」。probe_page_shell
+    用 textContent 明明抓到了这个 label（日志里打印出来了），但
+    page.locator('text=パスワードで続ける').count() 恒为 0 ——
+    text= 只匹配"渲染后的可见文本节点"，而该 label 挂在嵌套 span /
+    aria 属性上，Playwright 的文本引擎看不到它。
+    这里用 JS 直搜 + closest('button,a,[role=button]') 取真实可点击祖先，
+    再交给 ElementHandle 点击，语义与用户点击一致。
+    """
+    # 返回**惰性 Locator**，不是 ElementHandle。
+    #
+    # 2026-11-08 决定性证据：ElementHandle 在页面 reload 后彻底失效，连
+    # is_visible() 都抛 TargetClosedError: "Target page, context or browser
+    # has been closed"。而 wait_continue_with_password 内部本来就会 reload 恢复，
+    # 所以任何跨 reload 保存的句柄都不可用。
+    # 方案：给整个页面打一个 data 标记（JS 一遍），再用 page.locator() 惰性定位——
+    # Locator 每次操作时才重新解析 DOM，天然免疫 reload。
+    js = """
+(labels) => {
+  const norm = s => (s || '').replace(/\\s+/g, ' ').trim();
+  const sel = 'button, a, [role=\"button\"], input[type=\"submit\"], input[type=\"button\"]';
+  // 先清掉旧标记，避免多轮累积
+  document.querySelectorAll('[data-oai-pwd]').forEach(e => e.removeAttribute('data-oai-pwd'));
+  for (const el of Array.from(document.querySelectorAll(sel))) {
+    const t = norm(el.textContent) || norm(el.value) || norm(el.getAttribute('aria-label'));
+    if (!t) continue;
+    for (const label of labels) {
+      if (t === label || t.includes(label)) {
+        const clickable = el.closest('button, a, [role=\"button\"]') || el;
+        const r = clickable.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          clickable.setAttribute('data-oai-pwd', '1');
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+"""
+    # 关键守卫：必须处在注册语境（email-verification），不能是登录页。
+    #
+    # 2026-11-08 实测：在 email-verification 还没水合完（_shell_is_blank 判为
+    # 非空壳）时，DOM 里可能残留上一次导航的登录页按钮，JS 会命中它并返回，
+    # 点击后跳到 /log-in/password，被上层误判成"该邮箱已有账号"。
+    # 成功案例（4467）当时用的是英文 text= 选择器，恰好匹配不到残留元素，
+    # 反而多等了一轮 reload，页面水合完整后才命中正确的注册入口。
+    try:
+        url_now = str(page.url or "")
+    except Exception:  # noqa: BLE001
+        url_now = ""
+    # 严格守卫：必须停在验证页。2026-11-08 实测：页面未水合完时 DOM 里有
+    # 登录页残留按钮，JS 命中后点击会跳到 /log-in/password，
+    # 上层误判成"该邮箱已有账号"并白扔一个邮箱。
+    if "email-verification" not in url_now:
+        return None
+    try:
+        found = await page.evaluate(js, labels)
+    except Exception:  # noqa: BLE001
+        return None
+    if not found:
+        return None
+    # 二次确认：标记完成后 URL 仍不能在登录页
+    try:
+        after = str(page.url or "")
+    except Exception:  # noqa: BLE001
+        after = ""
+    if "email-verification" not in after:
+        try:
+            await page.evaluate("() => document.querySelectorAll('[data-oai-pwd]').forEach(e => e.removeAttribute('data-oai-pwd'))")
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+    # 惰性 Locator：跨 reload 依然有效
+    return page.locator('[data-oai-pwd="1"]').first
+
+
 async def wait_continue_with_password(page, timeout_s: float = 30.0, reload_limit: int = 2, log=None):
     """等 email-verification 渲染出 Continue with password，页面空壳时 reload 恢复。
 
@@ -1997,12 +2234,20 @@ async def wait_continue_with_password(page, timeout_s: float = 30.0, reload_limi
     loop = asyncio.get_event_loop()
     deadline = loop.time() + timeout_s
     reloads = 0
+    # 直接取全表，不走 find_label_text。
+    #
+    # 2026-11-08 实测：find_label_text 用「是否含 \u4e00-\u9fff」区分中英文，
+    # 但日文汉字（続/使用/ password 的「使用」等）同样落在该区间，
+    # 于是 'パスワードで続ける' 被当成中文筛掉，选择器里反而没有它。
+    # 这里不需要语言过滤——Playwright 的多选择器是"命中任一即可"，
+    # 全表放进去最省事也最稳（Playwright 的 text= 默认子串匹配，不区分大小写）。
+    labels = list(ACTION_LABELS.get("password") or ["Continue with password"])
     while True:
-        link = await pick_visible(page.locator('text=Continue with password'), timeout_s=4.0)
-        if link is not None:
+        link_el = await _find_clickable_by_labels(page, labels)
+        if link_el is not None:
             if reloads:
-                emit(f"[stage:password] ✓ reload {reloads} 次后验证页恢复，已找到 Continue with password")
-            return link
+                emit(f"[stage:password] ✓ reload {reloads} 次后验证页恢复，已找到密码入口")
+            return link_el
         if loop.time() >= deadline:
             return None
         shell = await probe_page_shell(page)
@@ -2027,6 +2272,51 @@ async def wait_continue_with_password(page, timeout_s: float = 30.0, reload_limi
 async def find_and_click(page, texts: list[str], role: str = "button") -> bool:
     for text in texts:
         if await click_locator(page.get_by_role(role, name=text, exact=False).first):
+            return True
+    return False
+
+
+# 密码页上**不能**点的按钮：一次性验证码（免密）分支。
+# 2026-11-09 实测：create-account/password 页同时存在两个 submit 按钮：
+#   「続行」/「Continue」                     ← 我们要点的
+#   「ワンタイムコードでサインアップ」          ← 点了会走免密注册，验证码发出去
+#                                            但页面不跳 email_verification，最终 60s 超时
+ONE_TIME_CODE_SKIP_KEYWORDS = ("ワンタイム", "one-time", "一次性", "免密", "passwordless")
+
+
+async def click_password_submit(page) -> bool:
+    """点密码页的「继续」按钮，绝不点一键码（免密）按钮。
+
+    为什么不能用 `button[type="submit"]` 的第一个：DOM 顺序不稳定，实测同一页面
+    两个 submit 按钮谁在前取决于渲染时机。点到一键码那条就会静默走错分支，
+    表现为「密码提交后仍停在 set_password，等 email_verification 60s 超时」。
+    """
+    # 1) 优先按角色+文案精确匹配
+    for text in SUBMIT_BUTTON_TEXT:
+        try:
+            btn = page.get_by_role("button", name=text, exact=True).first
+            if await btn.count() and await btn.is_visible():
+                if await click_locator(btn):
+                    emit_log(f"[trace] 密码提交点击按钮: {text}", flush=True)
+                    return True
+        except Exception:  # noqa: BLE001
+            continue
+    # 2) 文案都对不上：遍历 submit 按钮，跳过一键码
+    try:
+        subs = page.locator('button[type="submit"]')
+        total = await subs.count()
+    except Exception:  # noqa: BLE001
+        total = 0
+    for i in range(total):
+        b = subs.nth(i)
+        try:
+            label = (await b.inner_text() or "").strip()
+        except Exception:  # noqa: BLE001
+            label = ""
+        if any(k in label for k in ONE_TIME_CODE_SKIP_KEYWORDS):
+            continue
+        if await click_locator(b):
+            emit_log(f"[trace] 密码提交点击 submit[{i}] label={label[:30]!r}", flush=True)
             return True
     return False
 
@@ -2244,6 +2534,35 @@ def _fingerprint_mismatch_warnings(real_fp: dict, env: dict, tz_pool: list[str])
         except ValueError:
             pass
 
+    # ★ 2026-11-13 新增：outer 超过 screen 是几何上不可能的物理状态 ★
+    #
+    # 真人浏览器的窗口不可能比屏幕还大。`window.outerWidth > screen.width` 或
+    # `outerHeight > screen.height` 是反欺诈侧**零成本、零假正例**的判据——一行
+    # JS 就能测，不需要行为分析、不需要看 IP。
+    #
+    # 历史实测（DB registrations 284 条可解析的实际指纹行）：
+    #   67/284 = 23% 命中，例如
+    #     reg 4520 viewport=1920x1080 screen=1920x1080 outer=1920x1165
+    #     reg 4511 viewport=1536x864  screen=1536x864  outer=1536x949
+    # 根因是 _screen_for_viewport() 曾把 screen 池限成 4 个高分屏却在挑不到时
+    # 返回兜底值，实际落地成 viewport 同尺寸，而 window 仍是 viewport+85。
+    # 已按「screen 决定 window 上限」重写（见 browser_stack）。
+    screen = str(real_fp.get("screen") or "")
+    if outer and screen:
+        try:
+            outer_w, outer_h = (int(x) for x in outer.split("x"))
+            screen_w, screen_h = (int(x) for x in screen.split("x"))
+            if outer_w > screen_w:
+                warnings.append(
+                    f"outerWidth({outer_w}) > screen.width({screen_w})，物理不可能"
+                )
+            if outer_h > screen_h:
+                warnings.append(
+                    f"outerHeight({outer_h}) > screen.height({screen_h})，物理不可能"
+                )
+        except ValueError:
+            pass
+
     color_depth = real_fp.get("colorDepth")
     if os_name and isinstance(color_depth, (int, float)) and not isinstance(color_depth, bool):
         expect_depth = 30 if os_name == "macos" else 24
@@ -2377,7 +2696,7 @@ class Registrator:
         try:
             async with OAuthCallbackListener(redirect_uri, state) as callback_listener:
                 async with locked_camoufox(launch_options, AsyncCamoufox) as browser:
-                    context = await browser.new_context(locale="en-US")
+                    context = await browser.new_context(**context_options_for(launch_options))
                     page = await context.new_page()
                     page.on("response", lambda response: capture_callback_url(response.url))
                     page.on("request", lambda request: capture_callback_url(request.url))
@@ -3456,9 +3775,8 @@ class Registrator:
         test_phone: str = "2025550123",
         country_iso: str = "",
     ) -> dict:
-        """复用 profile 跑到 OAuth add-phone 页并 dry-run 填表，不提交、不租号。"""
-        if not profile_path:
-            raise RegisterError("oauth", "缺少可复用的 profile_path")
+        """跑到 OAuth add-phone 页并 dry-run 填表，不提交、不租号。"""
+        # profile 不再要求「可复用」：没给就现开一个临时目录，用完即删。
         pkce = generate_pkce()
         state = b64url(secrets.token_bytes(24))
         auth_url = await fetch_authorize(
@@ -3481,14 +3799,14 @@ class Registrator:
 
         try:
             async with OAuthCallbackListener(redirect_uri, state) as listener:
-                async with locked_camoufox(launch_options, AsyncCamoufox) as browser:
+                async with ephemeral_camoufox(launch_options, AsyncCamoufox, prefix="oauth") as browser:
                     is_persistent = launch_options.get("persistent_context", False)
                     if is_persistent:
                         context = browser
                         pages = context.pages
                         page = pages[0] if pages else await context.new_page()
                     else:
-                        context = await browser.new_context(locale="en-US")
+                        context = await browser.new_context(**context_options_for(launch_options))
                         page = await context.new_page()
                     page.on("response", lambda response: capture(response.url))
                     page.on("request", lambda request: capture(request.url))
@@ -3966,9 +4284,7 @@ class Registrator:
         password: str = "",
         totp_secret: str = "",
     ) -> dict:
-        """复用 profile 完成 OAuth；遇到 add-phone 时使用指定 activation/phone 继续。"""
-        if not profile_path:
-            raise RegisterError("oauth", "缺少可复用的 profile_path")
+        """完成 OAuth；遇到 add-phone 时使用指定 activation/phone 继续。"""
         if not activation_id or not phone:
             raise RegisterError("oauth", "缺少 activation_id 或 phone")
 
@@ -4134,9 +4450,7 @@ class Registrator:
         password: str = "",
         totp_secret: str = "",
     ) -> dict:
-        """复用一个 profile 浏览器会话完成 OAuth；add-phone 拒号时在同一会话内换号重试。"""
-        if not profile_path:
-            raise RegisterError("oauth", "缺少可复用的 profile_path")
+        """用一个浏览器会话完成 OAuth；add-phone 拒号时在同一会话内换号重试。"""
         if rent_next_phone is None:
             raise RegisterError("oauth", "缺少租号回调 rent_next_phone")
         # 0 (or a negative value) means keep replacing numbers until OAuth succeeds.
@@ -4198,14 +4512,14 @@ class Registrator:
 
         try:
             async with OAuthCallbackListener(redirect_uri, state) as listener:
-                async with locked_camoufox(launch_options, AsyncCamoufox) as browser:
+                async with ephemeral_camoufox(launch_options, AsyncCamoufox, prefix="oauth") as browser:
                     is_persistent = launch_options.get("persistent_context", False)
                     if is_persistent:
                         context = browser
                         pages = context.pages
                         page = pages[0] if pages else await context.new_page()
                     else:
-                        context = await browser.new_context(locale="en-US")
+                        context = await browser.new_context(**context_options_for(launch_options))
                         page = await context.new_page()
                     page.on("response", lambda response: capture(response.url))
                     page.on("request", lambda request: capture(request.url))
@@ -4552,24 +4866,23 @@ class Registrator:
         设计目标：邮箱注册已完成后，profile 内已有登录 session；再次打开 OAuth
         authorize URL 应直接走 callback，从而拿到 Codex/CLI 需要的 refresh_token/id_token。
         """
-        if not profile_path:
-            raise RegisterError("oauth", "缺少可复用的 profile_path")
+        # profile 不再要求「可复用」：没给就现开一个临时目录，用完即删。
 
-        emit_log(f"[stage:oauth] 复用 profile 获取 OAuth token headless={headless}", flush=True)
+        emit_log(f"[stage:oauth] 打开 OAuth 获取 token headless={headless}", flush=True)
         start = asyncio.get_event_loop().time()
 
         network_retry_count = 0
         while True:
             launch_options = build_launch_options(proxy, profile_path, headless=headless)
             try:
-                async with locked_camoufox(launch_options, AsyncCamoufox) as browser:
+                async with ephemeral_camoufox(launch_options, AsyncCamoufox, prefix="oauth") as browser:
                     is_persistent = launch_options.get("persistent_context", False)
                     if is_persistent:
                         context = browser
                         pages = context.pages
                         page = pages[0] if pages else await context.new_page()
                     else:
-                        context = await browser.new_context(locale="en-US")
+                        context = await browser.new_context(**context_options_for(launch_options))
                         page = await context.new_page()
                     result = await self.oauth_from_page(
                         page,
@@ -5040,15 +5353,42 @@ class Registrator:
             if s2: filled.append(s2)
 
         # 3) 年龄（数字）或 4) 生日（日期）
-        age_num = str(random.randint(25, 35))
-        sel = await fill_by_selectors(
-            ['input[name="age"]', 'input[name="birthAge"]',
-             'input[type="number"][min]', 'input[type="tel"][maxlength="3"]'],
-            age_num,
-        )
-        if sel:
-            filled.append(sel)
+        #
+        # ★ 2026-11-13 关键修复：先判断页面上是不是「日期控件」，再决定填 age 还是 birthday ★
+        #
+        # 实测证据（reg 4518 vs 4520，同一账号同一天两次注册）：
+        #   reg 4518  filled=['input[name="name"]', 'input[name="age"]']   → 账号很快被停用
+        #   reg 4520  filled=['input[name="name"]', 'birthday(iso=...)']   → 存活 39h+
+        # 之后所有号（goal-opal / ovary / ipod）都退化成了 age 分支，全部短命。
+        #
+        # 根因：原顺序是「先试 age，成功就 else 跳过生日」，而当前 about-you 变体把
+        # 日期控件的 backing input 命名成 name="age"（type 仍可能是 number/text），
+        # is_date_control() 认不出来，于是把 "31" 这个年龄数字塞进日期控件，
+        # 真正的 birthday 隐藏域始终为空 —— OpenAI 侧看到的就是「用户没填生日」。
+        #
+        # 修法：用「页面上有 ≥3 个 role=spinbutton」这个可靠信号判定日期控件
+        # （React Aria DateField = 年/月/日 三个 spinbutton），命中就跳过 age 分支。
+        try:
+            _spin_probe = await page.locator('[role="spinbutton"]').count()
+        except Exception:
+            _spin_probe = 0
+        _age_filled = False
+        if _spin_probe < 3:
+            age_num = str(random.randint(25, 35))
+            sel = await fill_by_selectors(
+                ['input[name="age"]', 'input[name="birthAge"]',
+                 'input[type="number"][min]', 'input[type="tel"][maxlength="3"]'],
+                age_num,
+            )
+            if sel:
+                filled.append(sel)
+                _age_filled = True
         else:
+            emit_log(
+                f"[stage:profile] 检测到 {_spin_probe} 个 spinbutton → 判定为日期控件，跳过 age 分支",
+                flush=True,
+            )
+        if not _age_filled:
             # 生日：多变体兼容（hidden ISO / 可见 MM/DD/YYYY / React Aria DateField spinbutton / select）
             try:
                 year = date.today().year - random.randint(25, 35)
@@ -5807,9 +6147,10 @@ class Registrator:
         env = random_environment(region)
         launch_options = build_launch_options(proxy, profile_path, headless=headless, env=env)
         emit_log(
-            f"[env] 计划指纹: region={region or '未知'} viewport={env['viewport']['width']}x{env['viewport']['height']} "
+            f"[env] 计划指纹: region={region or '未知'} "
             f"expected_tz_pool={TIMEZONE_BY_REGION.get(region, []) if region else '未知'} "
-            f"locale={env['locale']} dsf={env['device_scale_factor']} timezone=geoip"
+            f"locale={env['locale']} timezone={env['timezone_id']} "
+            f"窗口=Camoofox原生(no_viewport) os={env['os']}"
         )
 
         access_token = ""
@@ -5822,7 +6163,7 @@ class Registrator:
                 f"[stage:browser] 启动 Camoufox headless={headless} profile={profile_path or '临时'}",
                 flush=True,
             )
-            browser_manager = AsyncCamoufox(**launch_options)
+            browser_manager = AsyncCamoufox(**strip_internal_keys(launch_options))
             browser_context = _DebugBrowserContext(browser_manager, debug_wait, debug_should_pause) if debug_wait else browser_manager
             async with browser_context as browser:
                 emit_log("[stage:browser] Camoufox 进程已就绪", flush=True)
@@ -5837,9 +6178,8 @@ class Registrator:
                 else:
                     context = await browser.new_context(
                         locale=env["locale"],
-                        viewport=env["viewport"],
-                        device_scale_factor=env["device_scale_factor"],
                         timezone_id=env["timezone_id"],
+                        no_viewport=True,
                     )
                     page = await context.new_page()
 
@@ -5952,8 +6292,16 @@ class Registrator:
                     raise EmailNavigationNotConsumedError(f"邮箱提交网络中断: {str(error)[:160]}") from error
 
                 # 探测器：等待 email-verification 或直跳 set_password（新链路：邮箱提交后直跳 /create-account/password）
+                #
+                # 2026-11-08 实测：提交邮箱后服务端会把浏览器导向
+                # /oauth/authorize，而该路径当前必被 CF 挑战（"Just a moment..."），
+                # 且 reload 也解不掉（连续 3 次 reload 仍停在挑战页 → 等 60s 超时判失败）。
+                # 对照实验：直接访问 https://auth.openai.com/email-verification
+                # 反而是正常页（title="Your session has ended - OpenAI"，无挑战）。
+                # 所以先做一次"绕行"：若落在 authorize 挑战页，就直接 goto
+                # email-verification —— 会话 cookie 已经建立，验证页认得这个会话。
                 try:
-                    state = await wait_for_any_phase(page, (PHASE_EMAIL_VERIFICATION, PHASE_SET_PASSWORD), 60, "email", challenge_grace_s=60)
+                    state = await wait_for_any_phase(page, (PHASE_EMAIL_VERIFICATION, PHASE_SET_PASSWORD), 210, "email", challenge_grace_s=180)
                     emit_log(f"[stage:email] 邮箱提交后 phase={state['phase']} url={state['url'][:120]}", flush=True)
                 except PageStuckError:
                     # dump 页面真实状态：错误信息 / 输入框值 / 可见文本
@@ -5999,13 +6347,72 @@ class Registrator:
                         page, log=lambda message: emit_log(message, flush=True)
                     )
                     if link is not None:
-                        await human_mouse_move(page, link)
-                        await random_pace(120, 300)
-                        if not await click_locator(link):
+                        # ElementHandle 会因页面 reload / React 重渲染而失效。
+                        # 2026-11-08 事故：wait_continue_with_password 内部做过
+                        # reload 恢复，返回的句柄在随后 click 时已 stale，
+                        # 表现为「已找到密码入口 → 无法点击」（独立测试同一句柄
+                        # 却能点成功，因为那时页面没 reload）。
+                        # 所以每次点击前重新查找，失败后重找再试一轮。
+                        clicked = False
+                        for attempt in range(3):
+                            fresh = await _find_clickable_by_labels(
+                                page, list(ACTION_LABELS.get("password") or [])
+                            )
+                            if fresh is None:
+                                emit_log(f"[stage:password] 第 {attempt+1} 次重找入口失败", flush=True)
+                                await page.wait_for_timeout(800)
+                                continue
+                            try:
+                                await human_mouse_move(page, fresh)
+                                await random_pace(120, 300)
+                                clicked = await click_locator(fresh)
+
+                            except Exception as click_error:  # noqa: BLE001
+                                emit_log(f"[stage:password] 第 {attempt+1} 次点击异常 "
+                                         f"{type(click_error).__name__}: {str(click_error)[:80]}", flush=True)
+                                clicked = False
+                            if clicked:
+                                emit_log(f"[stage:password] ✓ 第 {attempt+1} 次点击成功", flush=True)
+                                break
+                            else:
+                                emit_log(f"[stage:password] 第 {attempt+1} 次点击失败 "
+                                         f"原因={_CLICK_DIAG[-3:] if _CLICK_DIAG else '无'}", flush=True)
+                            await page.wait_for_timeout(800)
+                        if not clicked:
                             raise PageStuckError("email", "无法点击 Continue with password")
                         await page.wait_for_timeout(random.randint(1200, 2500))
                         # 探测器：密码页或回验证码页
                         state = await probe_page(page)
+                        # 跳到了 /log-in/password —— 这是我们点错了入口，不是账号已存在。
+                        #
+                        # 2026-11-08 实测：email-verification 页上的 "Continue with password"
+                        # 有时渲染成 href="/create-account/password"（注册入口），
+                        # 有时渲染成 href="/log-in/password"（登录入口）。同一邮箱
+                        # 在不同时刻可能拿到不同的 href，属页面水合时序问题（flaky），
+                        # 不是服务端对账号状态的确定性判断——实测 4 个邮箱用协议查
+                        # 全部是 email_otp_verification（干净、可注册），浏览器却渲染
+                        # 出 log-in 链接。所以不能据此判"账号已存在"并白扔邮箱。
+                        if state["phase"] == PHASE_LOGIN_PASSWORD:
+                            # 入口渲染成登录链接时，不要退回验证页 ——
+                            # 直接导航到注册密码页。
+                            #
+                            # 2026-11-08 两版对比得出：
+                            #   成功案例 4467：Continue with password → set_password
+                            #                 → 填密码 → 提交 → 9 秒收到验证码
+                            #   失败版本：回退到 email-verification →
+                            #            直接等码 → 3 分钟超时（码根本没发）
+                            # 结论：**必须先到 /create-account/password 提交密码，
+                            # 服务端才会发验证码**。退回验证页等于跳过这一步，
+                            # 码永远不来。所以这里改成主动导航到密码页。
+                            emit_log("[stage:password] 入口渲染成登录链接，直接导航到注册密码页", flush=True)
+                            try:
+                                await page.goto("https://auth.openai.com/create-account/password",
+                                                wait_until="domcontentloaded", timeout=45000)
+                                await page.wait_for_timeout(4000)
+                            except Exception as goto_err:  # noqa: BLE001
+                                emit_log(f"[stage:password] 导航密码页失败 {type(goto_err).__name__}", flush=True)
+                            state = await probe_page(page)
+                            emit_log(f"[stage:password] 导航后 phase={state['phase']} url={state['url'][:90]}", flush=True)
                         emit_log(f"[stage:password] Continue with password 后 phase={state['phase']} url={state['url'][:120]}", flush=True)
                         raise_if_challenge(state, "Continue with password 后")
                         if state["phase"] not in (PHASE_SET_PASSWORD, PHASE_EMAIL_VERIFICATION):
@@ -6034,12 +6441,30 @@ class Registrator:
                     emit_log(f"[stage:password] 填写并提交账号密码 email={address} password={password}", flush=True)
                     if not await fill_password_with_reload(page, password):
                         raise PageStuckError("password", "密码填充未生效，刷新页面重试 3 次后仍未能写入")
-                    if not await click_locator(page.locator('button[type="submit"]').first):
+                    if not await click_password_submit(page):
                         raise PageStuckError("password", "未能提交密码")
                     await page.wait_for_timeout(random.randint(1200, 2500))
                 # 探测器：应回到验证码页
                 state = await probe_page(page)
                 emit_log(f"[stage:password] 密码提交后 phase={state['phase']} url={state['url'][:120]}", flush=True)
+                # 诊断：把页面错误提示与输入框状态打出来，
+                # 否则"停在 set_password 不跳转"只能靠猜。
+                try:
+                    diag = await page.evaluate("""
+                        () => {
+                            const errs = Array.from(document.querySelectorAll(
+                                '[role="alert"],[class*="error" i],[aria-invalid="true"]'))
+                                .map(e => (e.textContent || '').trim()).filter(Boolean).slice(0, 5);
+                            const btns = Array.from(document.querySelectorAll('button'))
+                                .map(b => ({text: (b.textContent||'').trim().slice(0,30),
+                                            type: b.type, disabled: b.disabled}))
+                                .filter(b => b.text).slice(0, 6);
+                            return {errs, btns, ready: document.readyState};
+                        }
+                    """)
+                    emit_log(f"[diag:pwd] {json.dumps(diag, ensure_ascii=False)[:600]}", flush=True)
+                except Exception as diag_err:  # noqa: BLE001
+                    emit_log(f"[diag:pwd] 采集失败 {type(diag_err).__name__}", flush=True)
                 raise_if_challenge(state, "设密码后")
                 if state["phase"] == PHASE_LOGIN_PASSWORD:
                     # 密码提交后被甩到登录页 = 该邮箱已注册（OpenAI 引导登录而非建号）。
@@ -6048,7 +6473,9 @@ class Registrator:
                 if state["phase"] not in (PHASE_EMAIL_VERIFICATION, PHASE_ABOUT_YOU, PHASE_CHATGPT_HOME):
                     # 密码提交偶发未跳转：再点一次提交并等待
                     emit_log(f"[trace] 设密码后仍停留在[{state['phase']}] {state['url'][:90]}，重试提交", flush=True)
-                    if await click_locator(page.locator('button[type="submit"]').first):
+                    # 重试提交：同样走 click_password_submit，避免点到一键码（免密）按钮。
+                    clicked = await click_password_submit(page)
+                    if clicked:
                         state = await wait_for_phase(page, PHASE_EMAIL_VERIFICATION, 60, "email", challenge_grace_s=60)
                         raise_if_challenge(state, "设密码后(重试)")
                     if state["phase"] not in (PHASE_EMAIL_VERIFICATION, PHASE_ABOUT_YOU, PHASE_CHATGPT_HOME):
@@ -6272,8 +6699,8 @@ class Registrator:
 
         try:
             async with OAuthCallbackListener(redirect_uri, state) as listener:
-                async with locked_camoufox(launch_options, AsyncCamoufox) as browser:
-                    context = await browser.new_context(locale="en-US")
+                async with ephemeral_camoufox(launch_options, AsyncCamoufox, prefix="oauth") as browser:
+                    context = await browser.new_context(**context_options_for(launch_options))
                     page = await context.new_page()
                     page.on("response", lambda r: capture(r.url))
                     page.on("request", lambda r: capture(r.url))

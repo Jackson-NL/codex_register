@@ -144,6 +144,76 @@ def test_sql_bucket_matches_python_for_blank_and_padded_values():
     db.close()
 
 
+def test_revoked_token_is_abnormal_even_when_jwt_not_expired():
+    """上游吊销的 AT 不会改写 JWT 的 exp —— 必须靠「上次刷新失败」判出异常。
+
+    实测：9 个账号的 AT 对上游返回 401 + code=token_revoked，但 JWT 仍写着
+    「有效至 2026-11-08」。只校验 exp 会把它们当成正常（用户报的那个现象）。
+    """
+    from datetime import datetime, timedelta
+
+    from app.services.account_status import health_of
+
+    now = datetime(2026, 11, 4, 12, 0, 0)
+    future = now + timedelta(days=4)  # exp 未过期
+
+    # 未刷新过：按可用处理
+    assert health_of(
+        {"status": "active", "access_token": "at"}, expires_at=future, now=now
+    ) == NORMAL
+    # 刷新被上游拒绝（凭据失效）→ 即使 exp 未过，也判异常
+    assert health_of(
+        {
+            "status": "active",
+            "access_token": "at",
+            "oauth_refresh_status": "failed",
+            "oauth_refresh_error": "上游返回未授权，凭据可能已失效",
+        },
+        expires_at=future,
+        now=now,
+    ) == ABNORMAL
+    # 巡检类失败（网络/额度/人机验证）不应影响可用性判断
+    for benign in (
+        "网络或代理错误，账号数据保持原样",
+        "额度查询失败，账号信息保持原样",
+        "上游要求人机验证或额外安全校验",
+    ):
+        assert health_of(
+            {
+                "status": "active",
+                "access_token": "at",
+                "oauth_refresh_status": "failed",
+                "oauth_refresh_error": benign,
+            },
+            expires_at=future,
+            now=now,
+        ) == NORMAL, benign
+
+
+def test_credential_fatal_error_markers():
+    """错误文案 → 是否「凭据已失效」的分类必须稳定，避免误判把好号推去重登。"""
+    from app.services.account_status import _is_credential_fatal
+
+    fatal = [
+        "上游返回未授权，凭据可能已失效",
+        "Refresh Token 已失效，请重新登录",
+        "token_revoked",
+        "invalid_grant",
+        "upstream_401",
+    ]
+    benign = [
+        "",
+        "网络或代理错误，账号数据保持原样",
+        "额度查询失败，账号信息保持原样",
+        "上游要求人机验证或额外安全校验",
+        "上游接口返回错误",
+    ]
+    for text in fatal:
+        assert _is_credential_fatal(text) is True, text
+    for text in benign:
+        assert _is_credential_fatal(text) is False, text
+
+
 def test_credentials_usable_boundaries():
     """凭据可用性：过期 / 无 AT / 脏时间 → 不可用；无 exp → 按可用（非 JWT 场景）。"""
     from datetime import datetime, timedelta

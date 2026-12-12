@@ -46,7 +46,7 @@ class FakeSub2APIClient:
 
 
 class FakeSyncClient(Sub2APIClient):
-    """复用真实 sync_upload_status 逻辑，只替换远端拉取。"""
+    """替换远端拉取，其余走真实逻辑。"""
 
     def __init__(self):
         super().__init__(base_url="https://sub2api.example", jwt="jwt")
@@ -202,48 +202,6 @@ class Sub2APIRouteTests(unittest.IsolatedAsyncioTestCase):
         payload = sub2api_api.Sub2APIUploadBody(ids=[1], group_id=42, overwrite_existing=False, include_token_error=True)
         self.assertEqual(payload.overwrite_existing, False)
         self.assertEqual(payload.include_token_error, True)
-
-    async def test_sync_endpoint_writes_status_and_returns_summary(self):
-        self.session.add_all(
-            [
-                Account(id=2, phone="15550000002", email="alice@example.com", password="p", totp_secret="JBSWY3DPEHPK3PXP", access_token="at", refresh_token="rt", id_token="it"),
-                Account(id=3, phone="15550000003", email="carol@example.com", password="p", totp_secret="JBSWY3DPEHPK3PXP", access_token="at", refresh_token="rt", id_token="it"),
-            ]
-        )
-        self.session.commit()
-        original = sub2api_api.create_sub2api_client
-        sub2api_api.create_sub2api_client = lambda: FakeSyncClient()
-        try:
-            result = await sub2api_api.sync_sub2api_upload_status(
-                sub2api_api.Sub2APIUploadStatusSyncBody(group_ids=[42, 108]),
-                self.session,
-            )
-            # 幂等：重复同步不重复插入
-            await sub2api_api.sync_sub2api_upload_status(
-                sub2api_api.Sub2APIUploadStatusSyncBody(group_ids=[42, 108]),
-                self.session,
-            )
-        finally:
-            sub2api_api.create_sub2api_client = original
-        self.assertEqual(result["total_local"], 3)  # person@example.com + alice + carol
-        self.assertEqual(result["matched_remote"], 1)
-        self.assertEqual(result["uploaded"], 2)  # alice × 2 分组
-        self.assertEqual(result["not_uploaded"], 4)  # person + carol × 2 分组
-        self.assertEqual(len(result["items"]), 6)
-        self.assertEqual(self.session.query(AccountSub2APIUpload).count(), 6)
-
-    async def test_sync_rejects_invalid_group_ids(self):
-        original = sub2api_api.create_sub2api_client
-        sub2api_api.create_sub2api_client = lambda: FakeSyncClient()
-        try:
-            with self.assertRaises(HTTPException) as context:
-                await sub2api_api.sync_sub2api_upload_status(
-                    sub2api_api.Sub2APIUploadStatusSyncBody(group_ids=[0]),
-                    self.session,
-                )
-        finally:
-            sub2api_api.create_sub2api_client = original
-        self.assertEqual(context.exception.status_code, 400)
 
     async def test_list_upload_status_filters_paginates(self):
         self.session.add_all(

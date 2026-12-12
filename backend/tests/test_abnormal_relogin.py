@@ -19,7 +19,7 @@ from app.db import Base
 from app.models import Account
 from app.services import abnormal_relogin_scheduler as mod
 from app.services.abnormal_relogin_scheduler import AbnormalReloginScheduler
-from app.services.account_relogin import AccountReloginService, JobError, ReloginResult
+from app.services.account_relogin import JobError
 
 
 def _factory():

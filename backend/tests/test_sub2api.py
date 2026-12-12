@@ -1304,95 +1304,6 @@ class UploadStatusPersistenceTests(unittest.TestCase):
         self.assertTrue(all(r.last_error == "No access token available" for r in token_errors))
 
 
-class SyncUploadStatusTests(unittest.IsolatedAsyncioTestCase):
-    def setUp(self):
-        self.engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
-        Base.metadata.create_all(bind=self.engine)
-        self.session = sessionmaker(bind=self.engine)()
-
-    def tearDown(self):
-        self.session.close()
-        self.engine.dispose()
-
-    async def test_sync_matches_by_email_and_writes_per_group_rows_idempotently(self):
-        self.session.add_all(
-            [
-                _complete_account(1, "Alice@Example.com"),
-                _complete_account(2, "bob@example.com"),
-                _complete_account(3, "carol@example.com"),
-            ]
-        )
-        self.session.commit()
-
-        async def request(method, url, headers, json=None):
-            if "/groups" in url:
-                return FakeResponse(
-                    200,
-                    {
-                        "data": [
-                            {"id": 42, "name": "Codex", "platform": "openai", "status": "active"},
-                            {"id": 108, "name": "Claude", "platform": "openai", "status": "active"},
-                        ]
-                    },
-                )
-            if "/api/v1/admin/accounts" in url:
-                return FakeResponse(
-                    200,
-                    {
-                        "data": {
-                            "items": [
-                                {"id": "r1", "name": "alice@example.com", "platform": "openai", "group_ids": [42, 108], "credentials_status": {"has_access_token": True, "has_refresh_token": True}},
-                                {"id": "r2", "name": "bob@example.com", "platform": "openai", "group_ids": [42, 108], "credentials_status": {"has_access_token": False, "has_refresh_token": False}},
-                            ],
-                            "page_size": 100,
-                            "total": 2,
-                        }
-                    },
-                )
-            return FakeResponse(404, {})
-
-        client = Sub2APIClient(base_url="https://sub2api.example", jwt="jwt", request=request)
-        result = await client.sync_upload_status(self.session, [42, 108])
-        self.assertEqual(result["total_local"], 3)
-        self.assertEqual(result["matched_remote"], 2)  # alice + bob（大小写不敏感匹配）
-        self.assertEqual(result["uploaded"], 2)  # alice × 2 分组
-        self.assertEqual(result["token_error"], 2)  # bob × 2 分组
-        self.assertEqual(result["not_uploaded"], 2)  # carol × 2 分组
-        self.assertEqual(len(result["items"]), 6)
-        rows = self.session.query(AccountSub2APIUpload).all()
-        self.assertEqual(len(rows), 6)
-        alice_rows = [r for r in rows if r.account_id == 1]
-        self.assertEqual({r.group_id for r in alice_rows}, {42, 108})
-        self.assertTrue(all(r.status == "uploaded" for r in alice_rows))
-        self.assertEqual(alice_rows[0].remote_id, "r1")
-        bob_rows = [r for r in rows if r.account_id == 2]
-        self.assertTrue(all(r.status == "token_error" for r in bob_rows))
-        # 重复同步走 upsert，不重复插入
-        await client.sync_upload_status(self.session, [42, 108])
-        self.session.commit()
-        self.assertEqual(self.session.query(AccountSub2APIUpload).count(), 6)
-
-    async def test_sync_records_group_mismatch_when_remote_not_in_target_group(self):
-        self.session.add(_complete_account(1, "person@example.com"))
-        self.session.commit()
-
-        async def request(method, url, headers, json=None):
-            if "/groups" in url:
-                return FakeResponse(200, {"data": [{"id": 42, "name": "Codex", "platform": "openai", "status": "active"}]})
-            if "/api/v1/admin/accounts" in url:
-                return FakeResponse(200, {"data": {"items": [
-                    {"id": "r1", "name": "person@example.com", "platform": "openai", "group_ids": [42], "credentials_status": {"has_access_token": True, "has_refresh_token": True}},
-                ], "page_size": 100, "total": 1}})
-            return FakeResponse(404, {})
-
-        client = Sub2APIClient(base_url="https://sub2api.example", jwt="jwt", request=request)
-        result = await client.sync_upload_status(self.session, [42, 108])
-        statuses = {(r.account_id, r.group_id): r.status for r in self.session.query(AccountSub2APIUpload).all()}
-        self.assertEqual(statuses[(1, 42)], "uploaded")
-        self.assertEqual(statuses[(1, 108)], "group_mismatch")
-        self.assertEqual(result["group_mismatch"], 1)
-
-
 class Sub2APIProxyTests(unittest.IsolatedAsyncioTestCase):
     def test_resolve_proxy_falls_back_to_default_proxy(self):
         self.assertEqual(
@@ -1426,19 +1337,22 @@ class Sub2APIProxyTests(unittest.IsolatedAsyncioTestCase):
             sub2api_service.httpx.AsyncClient = original
         self.assertEqual(captured["proxy"], "http://127.0.0.1:7890")
 
-    def test_factory_uses_settings_proxy_override_then_default(self):
+    def test_factory_uses_settings_proxy_override_else_direct(self):
+        """显式配置优先；留空直连（不继承 default_proxy，见 resolve_sub2api_proxy 注释）。"""
         original_value = sub2api_service.settings.sub2api_proxy
         original_default = sub2api_service.settings.default_proxy
         sub2api_service.settings.sub2api_proxy = ""
         sub2api_service.settings.default_proxy = "http://127.0.0.1:7890"
         try:
-            self.assertEqual(sub2api_client_from_settings().proxy, "http://127.0.0.1:7890")
+            # 留空 = 直连，不继承 default_proxy（Sub2API 在 CF 后面，走代理会被断连）
+            self.assertEqual(sub2api_client_from_settings().proxy, "")
             sub2api_service.settings.sub2api_proxy = "direct"
             self.assertEqual(sub2api_client_from_settings().proxy, "")
             sub2api_service.settings.sub2api_proxy = "http://socks5:1080"
             self.assertEqual(sub2api_client_from_settings().proxy, "http://socks5:1080")
         finally:
             sub2api_service.settings.sub2api_proxy = original_value
+            sub2api_service.settings.default_proxy = original_default
             sub2api_service.settings.default_proxy = original_default
 
     async def test_region_block_403_becomes_actionable_error(self):

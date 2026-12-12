@@ -76,6 +76,8 @@ class FakeUpstream:
         self.token_body: dict = {}
         self.init_body: dict = INIT_OK
         self.me_body: dict = ME
+        # 非 200 时回传的 body；置空则用默认 {"error":{"message":"upstream"}}
+        self.me_error_body: dict = {}
 
     async def __call__(self, *, method, url, token, proxy, body, timeout):
         self.calls.append((method, url, token))
@@ -87,7 +89,9 @@ class FakeUpstream:
         if url.endswith("/backend-api/me"):
             if self.me_status == 200:
                 return 200, dict(self.me_body)
-            return self.me_status, {"error": {"message": "upstream"}}
+            # 失败时回传自定义 body，便于测试 challenge / token_revoked 等不同错误分类
+            body = self.me_error_body or {"error": {"message": "upstream"}}
+            return self.me_status, dict(body)
         if url.endswith("/conversation/init"):
             if self.init_status == 200:
                 return 200, dict(self.init_body)
@@ -250,6 +254,47 @@ async def test_no_credentials_reports_missing():
         await service.refresh_one(account_id)
     assert excinfo.value.code == "missing_credentials"
     assert "重新登录" in excinfo.value.message
+    await service.shutdown()
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_credential_failure_persists_unhealthy_status():
+    """凭据失效必须落库成异常，否则刷新报错后账号仍显示正常（用户实测的 9 个 token_revoked）。"""
+    factory, engine = memory_session_factory()
+    upstream = FakeUpstream()
+    upstream.me_status = 401          # 上游拒绝 AT
+    upstream.token_body = {}          # 无 RT 可换（这些账号都没有 RT）
+    service = AccountRefreshService(session_factory=factory, fetcher=upstream)
+    account_id = make_account(factory, refresh_token="")
+    with pytest.raises(RefreshError) as excinfo:
+        await service.refresh_one(account_id)
+    assert excinfo.value.code == "upstream_401"
+    with factory() as db:
+        account = db.get(Account, account_id)
+        assert account.status == "unhealthy"
+        assert account.oauth_refresh_status == "failed"
+        assert "未授权" in (account.oauth_refresh_error or "")
+    await service.shutdown()
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_benign_failure_keeps_status_and_only_records_error():
+    """巡检类失败（人机验证/网络）不该把可用账号打成异常，否则会把好号推去重登。"""
+    factory, engine = memory_session_factory()
+    upstream = FakeUpstream()
+    upstream.me_status = 403          # challenge
+    upstream.me_error_body = {"error": {"code": "challenge_required"}}
+    service = AccountRefreshService(session_factory=factory, fetcher=upstream)
+    account_id = make_account(factory, refresh_token="")
+    with pytest.raises(RefreshError):
+        await service.refresh_one(account_id)
+    with factory() as db:
+        account = db.get(Account, account_id)
+        assert account.status == "active"          # 保持不变
+        assert account.oauth_refresh_status == "failed"
+        assert account.oauth_refresh_error
     await service.shutdown()
     engine.dispose()
 

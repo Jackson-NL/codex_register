@@ -13,7 +13,7 @@ from app.api import account_relogin as api
 from app.config import settings
 from app.db import Base, SessionLocal
 from app.models import Account
-from app.services.account_relogin import AccountReloginService, JobError
+from app.services.account_relogin import AccountReloginService, JobError, RTRefreshError
 from app.services.account_relogin_protocol import ReloginResult
 
 
@@ -238,11 +238,11 @@ async def test_auto_save_commit_failure_is_explicit_and_manual_retry_clears_it(c
 
 @pytest.mark.asyncio
 async def test_auto_save_at_only_updates_at_and_keeps_existing_rt():
-    """只拿到 AT 时：新 AT 必须入库，旧 RT 原样保留，且不报错。
+    """只拿到 AT 且库内 RT 轮换失败时：新 AT 入库，旧 RT 原样保留，且不报错。
 
     AT 与 RT 是两个独立凭据：AT 管「现在能不能用」，RT 管「以后能不能自动续期」。
-    早先版本在这里直接拒绝保存（409），结果是登录成功、AT 也拿到了却什么都没入库；
-    现在改为「新 AT 照常写、旧 RT 留原样」。
+    轮换兜底失败（RT 失效/被并发任务轮换）时降级为 AT-only；库内 RT 未被本次
+    操作动过，续期能力不受影响。
     """
     engine = memory_engine()
     Base.metadata.create_all(engine)
@@ -259,6 +259,11 @@ async def test_auto_save_at_only_updates_at_and_keeps_existing_rt():
         return ReloginResult(email=EMAIL, access_token="web-at")
 
     service = AccountReloginService(runner=runner, session_factory=factory)
+
+    async def failed_rotation(refresh_token, proxy):
+        raise RTRefreshError("HTTP 400")
+
+    service._rotate_stored_rt = failed_rotation
     created = await service.create_job(inputs())
     snapshot = await complete(service, created["id"])
     item = snapshot["items"][0]
@@ -271,6 +276,101 @@ async def test_auto_save_at_only_updates_at_and_keeps_existing_rt():
         # AT 被更新为新的，RT 保持旧的
         assert (account.access_token, account.refresh_token) == ("web-at", "old-rt")
         # 已拥有 RT，刷新状态不应被打回 pending
+        assert account.oauth_refresh_status == "success"
+    # 轮换失败后文案不再声称「无法自动续期」
+    assert "无法自动续期" not in (item["warning"] or "")
+    assert "自动续期不受影响" in (item["warning"] or "")
+    await service.shutdown()
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rt_rotation_dead_rt_reports_honestly():
+    """库内 RT 已被上游吊销/过期（invalid_refresh_token）：如实报告失效，不误导。
+
+    account_refresh 只在 AT 失效时才使用 RT，AT 一直可用时死 RT 长期不被发现；
+    重登的轮换兜底是第一个真正去用它的路径，必须把失效暴露出来。
+    """
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        db.add(
+            Account(
+                phone="keep", email=EMAIL, access_token="old-at", refresh_token="dead-rt"
+            )
+        )
+        db.commit()
+
+    async def runner(**kwargs):
+        return ReloginResult(email=EMAIL, access_token="web-at")
+
+    service = AccountReloginService(runner=runner, session_factory=factory)
+
+    async def dead_rotation(refresh_token, proxy):
+        raise RTRefreshError("HTTP 401: invalid_refresh_token")
+
+    service._rotate_stored_rt = dead_rotation
+    created = await service.create_job(inputs())
+    snapshot = await complete(service, created["id"])
+    item = snapshot["items"][0]
+    assert item["status"] == "succeeded"
+    assert "库内 RT 已失效" in (item["warning"] or "")
+    # 死 RT 场景不能声称「续期不受影响」
+    assert "自动续期不受影响" not in (item["warning"] or "")
+    with factory() as db:
+        account = db.scalar(select(Account))
+        # AT-only 结果照常入库，死 RT 原样保留（是否清理由人工/刷新任务决定）
+        assert (account.access_token, account.refresh_token) == ("web-at", "dead-rt")
+    await service.shutdown()
+    engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_rt_rotation_fallback_completes_credentials_when_oauth_blocked():
+    """OAuth 被上游 step-up 挡住且库内 RT 有效：轮换兜底补全 AT+RT（完整凭据）。
+
+    2026-11 上游对 Codex 授权强制邮箱重验证/补手机号，纯协议拿不到新 RT；
+    库内已有有效 RT 的账号走 refresh_token grant 轮换，不需要任何验证码。
+    """
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    with factory() as db:
+        db.add(
+            Account(
+                phone="keep", email=EMAIL, access_token="old-at", refresh_token="old-rt"
+            )
+        )
+        db.commit()
+
+    async def runner(**kwargs):
+        return ReloginResult(email=EMAIL, access_token="web-at")
+
+    service = AccountReloginService(runner=runner, session_factory=factory)
+    rotated_calls = []
+
+    async def fake_rotation(refresh_token, proxy):
+        rotated_calls.append((refresh_token, proxy))
+        return {
+            "access_token": "rotated-at",
+            "refresh_token": "rotated-rt",
+            "id_token": "rotated-idt",
+        }
+
+    service._rotate_stored_rt = fake_rotation
+    created = await service.create_job(inputs())
+    snapshot = await complete(service, created["id"])
+    item = snapshot["items"][0]
+    assert item["status"] == "succeeded"
+    # 轮换用了库内 RT
+    assert rotated_calls and rotated_calls[0][0] == "old-rt"
+    assert item["has_refresh_token"] and item["token_source"] == "rt_refresh"
+    assert "轮换出新 AT+RT" in (item["warning"] or "")
+    with factory() as db:
+        account = db.scalar(select(Account))
+        # 轮换出的新凭据整组入库（RT 是轮换式的，必须回写）
+        assert (account.access_token, account.refresh_token) == ("rotated-at", "rotated-rt")
         assert account.oauth_refresh_status == "success"
     await service.shutdown()
     engine.dispose()
@@ -647,4 +747,193 @@ async def test_api_create_reveal_contract_and_local_frontend_origin(
         assert saved.status_code == 200
         assert saved.json()["account_id"] == snapshot["items"][0]["saved_account_id"]
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_remove_local_is_idempotent(api_app, monkeypatch):
+    """按邮箱幂等删除：有就删，没有也返回成功而不是 404。"""
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(api, "SessionLocal", factory)
+    with factory() as db:
+        db.add(Account(phone="p1", email=EMAIL))
+        db.commit()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        first = await client.post("/api/account-relogin/remove-local", json={"email": EMAIL})
+        assert first.status_code == 200
+        assert first.json()["removed"] is True
+        with factory() as db:
+            assert db.scalars(select(Account)).all() == []
+
+        # 再删一次：本地已无此账号，必须同样成功且 removed=False
+        second = await client.post(
+            "/api/account-relogin/remove-local", json={"email": EMAIL}
+        )
+        assert second.status_code == 200
+        assert second.json()["removed"] is False
+
+        # 大小写与空格归一化后仍是同一个邮箱
+        third = await client.post(
+            "/api/account-relogin/remove-local", json={"email": "  PERSON@EXAMPLE.COM  "}
+        )
+        assert third.status_code == 200
+        assert third.json()["removed"] is False
+        assert third.json()["email"] == EMAIL
+
+
+@pytest.mark.asyncio
+async def test_relogin_item_uses_local_credentials(api_app, monkeypatch):
+    """重新登录：凭据从库里取，前端只给 job/item id。"""
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+    monkeypatch.setattr(api, "SessionLocal", factory)
+
+    seen = []
+
+    async def runner(**kwargs):
+        seen.append(kwargs.get("email"))
+        return ReloginResult(email=kwargs.get("email", EMAIL), access_token="new-at")
+
+    service = AccountReloginService(runner=runner, session_factory=factory)
+    api_app.dependency_overrides[api.get_service] = lambda: service
+
+    with factory() as db:
+        db.add(Account(phone="p1", email=EMAIL, password=PASSWORD, totp_secret=SECRET))
+        db.commit()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        created = (await client.post(
+            "/api/account-relogin/jobs", json={"accounts": inputs()}
+        )).json()
+        snapshot = await complete(service, created["id"])
+        item_id = snapshot["items"][0]["id"]
+
+        again = await client.post(
+            f"/api/account-relogin/jobs/{created['id']}/items/{item_id}/relogin"
+        )
+        assert again.status_code == 200
+        assert again.json()["total"] == 1
+        await complete(service, again.json()["id"])
+        assert seen and seen[-1] == EMAIL
+
+    # 库中无此账号时明确拒绝，而不是静默用空密码去登录
+    with factory() as db:
+        db.query(Account).delete()
+        db.commit()
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_app), base_url="http://127.0.0.1:8000"
+    ) as client:
+        missing = await client.post(
+            f"/api/account-relogin/jobs/{created['id']}/items/{item_id}/relogin"
+        )
+        assert missing.status_code == 404
+    await service.shutdown()
     engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_new_refresh_token_from_protocol_run_is_written_to_db():
+    """端到端答案：协议重登拿到的**新 RT 会自动写库**，且三件套同时更新。
+
+    这是 2026-11-13 「只拿 AT 不拿 RT」修复的入库侧回归：修复前 OAuth 段因 consent 页
+    直接失败，RT 永远为空，所以库里只更新 AT；修复后 RT 非空，必须连同 AT/IDT 一起落库，
+    并把 oauth_refreshed_at 推进。
+    """
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    with factory() as db:
+        db.add(
+            Account(
+                phone="keep",
+                email=EMAIL,
+                access_token="old-at",
+                refresh_token="old-rt",
+                id_token="old-idt",
+            )
+        )
+        db.commit()
+
+    async def full_runner(**kwargs):
+        kwargs["on_stage"]("consent")
+        return ReloginResult(
+            email=kwargs["email"],
+            access_token="brand-new-at",
+            refresh_token="brand-new-rt",
+            id_token="brand-new-idt",
+            web_access_token="web-at",
+            credential_completeness="complete",
+            token_source="codex",
+        )
+
+    service = AccountReloginService(runner=full_runner, session_factory=factory)
+    created = await service.create_job(inputs(), proxy="", concurrency=1, timeout_s=180)
+    snapshot = await complete(service, created["id"])
+    item = snapshot["items"][0]
+    assert item["status"] == "succeeded"
+    assert item["has_refresh_token"] is True
+    assert item["saved_account_id"] is not None
+    messages = [line["message"] for line in snapshot["logs"]]
+    assert "登录成功：已获取 RT + AT" in messages
+    assert "账号凭据已写入数据库" in messages
+
+    with factory() as db:
+        account = db.scalars(select(Account).where(Account.email == EMAIL)).one()
+        assert account.access_token == "brand-new-at"
+        assert account.refresh_token == "brand-new-rt"
+        assert account.id_token == "brand-new-idt"
+        assert account.oauth_refresh_status == "success"
+        assert account.oauth_refreshed_at is not None
+    await service.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_at_only_run_keeps_existing_refresh_token_in_db():
+    """只拿到 AT 时不覆盖库里已有的 RT —— 两条凭据互不冲突。"""
+    engine = memory_engine()
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, class_=Session, expire_on_commit=False)
+    with factory() as db:
+        db.add(
+            Account(
+                phone="keep",
+                email=EMAIL,
+                access_token="old-at",
+                refresh_token="keep-this-rt",
+            )
+        )
+        db.commit()
+
+    async def at_only_runner(**kwargs):
+        return ReloginResult(
+            email=kwargs["email"],
+            access_token="new-at-only",
+            refresh_token="",
+            web_access_token="web-at",
+            credential_completeness="at_only",
+            token_source="web",
+        )
+
+    service = AccountReloginService(runner=at_only_runner, session_factory=factory)
+    created = await service.create_job(inputs(), proxy="", concurrency=1, timeout_s=180)
+    snapshot = await complete(service, created["id"])
+    item = snapshot["items"][0]
+    assert item["status"] == "succeeded"
+    assert item["has_refresh_token"] is False
+    messages = [line["message"] for line in snapshot["logs"]]
+    assert "登录成功：已获取 AT（未返回 RT）" in messages
+
+    with factory() as db:
+        account = db.scalars(select(Account).where(Account.email == EMAIL)).one()
+        assert account.access_token == "new-at-only"
+        assert account.refresh_token == "keep-this-rt"
+        # 已有 RT 就不该被打回 pending —— 账号仍具备自动续期能力。
+        assert account.oauth_refresh_status == "success"
+    await service.shutdown()

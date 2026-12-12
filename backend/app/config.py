@@ -130,6 +130,14 @@ class Settings(BaseSettings):
     oauth_authorize_url: str = "https://auth.openai.com/api/accounts/authorize"
     oauth_client_id: str = "app_X8zY6vW2pQ9tR3dE7nK1jL5gH"
 
+    # ---------- 下游来源标识 ----------
+    # 上传到 Sub2API / ChatGPT2API 时写进远端记录的来源名。
+    # 目的：远端可用该字段区分批次来源，但绝不能暴露内部仓名。
+    # 默认 "web"（与原生网页注册号同值，混同于正常来源）；
+    # 留空字符串则该字段完全不发送（不是发空串）。
+    # 需要区分批次时，在 .env 里改成任意中性名即可，不必改代码。
+    upstream_source_name: str = "web"
+
     # ---------- Sub2API 管理端上传 ----------
     sub2api_base_url: str = ""
     sub2api_admin_api_key: str = ""
@@ -139,6 +147,16 @@ class Settings(BaseSettings):
     # Sub2API 部署侧按出口 IP 地区做准入（REGION_NOT_SUPPORTED → HTTP 403），
     # 本机直连会被拒。留空时回退 default_proxy；填 direct/none 强制直连。
     sub2api_proxy: str = ""
+
+    # ---------- ChatGPT2API（gptGrok2api）账号导入 ----------
+    # 远端 /api/accounts/import-api、/api/accounts 列表与删除统一用 Admin Key
+    # 认证（X-API-Key 头），一个凭据覆盖全部接口。
+    chatgpt2api_base_url: str = ""
+    chatgpt2api_admin_key: str = ""
+    chatgpt2api_timeout: float = 30
+    # gptGrok2api 无地区准入，默认直连即可；填代理地址走代理，
+    # direct/none 等哨兵与 Sub2API 同义（强制直连）。留空=直连，不回退 default_proxy。
+    chatgpt2api_proxy: str = ""
 
     # ---------- 管理员入口 ----------
     # 只从 backend/.env 或运行环境读取，不回传到前端。
@@ -169,6 +187,12 @@ class Settings(BaseSettings):
     cf_temp_email_poll_timeout: int = 180
     cf_temp_email_max_retries: int = 3
     cf_temp_email_rate_limit_backoff: int = 10
+    # 收件箱查询专用超时（秒），区别于 http_client 默认的 20s。
+    # 2026-11-10 实测：temp-api.708651.xyz 的 /api/parsed_mails 在
+    # limit=60（wait_for_code 用的值）时响应波动 1.7s~30s，20s 默认值
+    # 会周期性打爆，报错 curl: (28) Connection timed out after 20010
+    # milliseconds，直接废掉整次注册。放宽到 60s 并配合重试。
+    cf_temp_email_inbox_timeout: float = 60.0
 
     # ---------- 自定义邮箱池生命周期（v2） ----------
     # 分配租约：超过该时长仍未释放的 in_use 视为泄漏，由收敛器保守回收。

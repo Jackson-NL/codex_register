@@ -112,8 +112,13 @@ class OAuthPolicyTests(unittest.TestCase):
             account = _account(mail_provider=provider or "unknown")
             self.assertNotEqual(oauth_block_reason(account), "")
 
-    def test_missing_profile_is_rejected(self):
-        self.assertEqual(oauth_block_reason(_account(profile_path="")), BLOCK_NO_PROFILE)
+    def test_missing_profile_no_longer_blocks(self):
+        """profile 已改为「每次现开临时目录、用完即删」，不再是准入条件。
+
+        这里断言的是**行为变更**：没有 profile_path 的账号也应当被放行。
+        继续要求它会把这些账号全部误判为不可用。
+        """
+        self.assertEqual(oauth_block_reason(_account(profile_path="")), "")
 
     def test_existing_refresh_token_is_rejected(self):
         self.assertEqual(oauth_block_reason(_account(refresh_token="rt-value")), BLOCK_HAS_REFRESH_TOKEN)

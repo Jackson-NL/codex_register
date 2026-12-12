@@ -17,12 +17,26 @@ def get_stats(db: Session = Depends(get_db)):
     # status 粗筛候选，再在 Python 侧用 health_of 精确判定——否则 1387 个「status=active
     # 但 AT 早已过期」的账号会被算成正常。
     candidates = db.execute(
-        select(Account.status, Account.access_token).where(status_case(NORMAL))
+        select(
+            Account.status,
+            Account.access_token,
+            Account.oauth_refresh_status,
+            Account.oauth_refresh_error,
+        ).where(status_case(NORMAL))
     ).all()
     normal_accounts = sum(
         1
-        for status, token in candidates
-        if health_of({"status": status, "access_token": token}) == NORMAL
+        for status, token, refresh_state, refresh_error in candidates
+        if health_of(
+            {
+                "status": status,
+                "access_token": token,
+                # 被上游吊销的 AT 不改写 JWT 的 exp，只有这两个字段能反映真实失效
+                "oauth_refresh_status": refresh_state,
+                "oauth_refresh_error": refresh_error,
+            }
+        )
+        == NORMAL
     )
     abnormal_accounts = total_accounts - normal_accounts
 

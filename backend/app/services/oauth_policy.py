@@ -53,8 +53,9 @@ def oauth_block_reason(account) -> str:
         return BLOCK_NOT_ALLOWED
     if account_in_active_cooldown(account):
         return BLOCK_COOLING
-    if not getattr(account, "profile_path", ""):
-        return BLOCK_NO_PROFILE
+    # 不再要求「已绑定持久 profile」：浏览器 profile 改为每次现开临时目录、
+    # 用完即删（见 browser_stack.ephemeral_camoufox）。
+    # 继续把 profile_path 当准入条件会把这些账号全部误判为不可用。
     if getattr(account, "refresh_token", ""):
         return BLOCK_HAS_REFRESH_TOKEN
     return ""

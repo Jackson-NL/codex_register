@@ -128,15 +128,33 @@ class TempmailClient:
         raise TempmailError("请求失败：重试次数用尽")
 
     async def _get_with_backoff(self, url: str, jwt: str) -> dict:
+        """GET JSON，429 与超时/瞬断都退避重试。
+
+        2026-11-10 实测事故：temp-api.708651.xyz 的 /api/parsed_mails
+        响应时间在 1.7s ~ 30s 之间剧烈波动（limit=60 时最慢），
+        而 http_client 默认 timeout=20s，导致创建任务时直接失败：
+          cf_temp_email 固定收件箱不可用: 查询失败 (HTTP -)
+          curl: (28) Connection timed out after 20010 milliseconds
+        原实现只有 status==429 才重试，超时（status 为 None）直接抛出，
+        所以一次慢响应就废掉一个邮箱。这里：
+          ① 收件箱查询用独立的大超时（收件箱超时区别于普通 API）；
+          ② 超时 / 连接错误也重试，退避间隔递增。
+        判定依据：只有 4xx（除 429）才是确定性失败，不该重试。
+        """
+        timeout = settings.cf_temp_email_inbox_timeout
+        last_detail = ""
         for attempt in range(self.max_retries):
             try:
-                return await get_json(url, headers=self._headers(jwt))
+                return await get_json(url, headers=self._headers(jwt), timeout=timeout)
             except Exception as exc:  # noqa: BLE001
                 detail, status = _http_error_info(exc)
-                if status == 429 and attempt < self.max_retries - 1:
+                last_detail = f"查询失败 (HTTP {status or '-'}) {detail or str(exc)}".strip()
+                retryable = status == 429 or status is None or status >= 500
+                if retryable and attempt < self.max_retries - 1:
+                    # 429 按限流退避；超时/5xx 用同样的递增退避
                     await asyncio.sleep(self.rate_limit_backoff * (attempt + 1))
                     continue
-                raise TempmailError(f"查询失败 (HTTP {status or '-'}) {detail or str(exc)}".strip()) from exc
+                raise TempmailError(last_detail) from exc
         raise TempmailError("查询失败：重试次数用尽")
 
     # ---------- 核心操作 ----------
@@ -198,9 +216,19 @@ class TempmailClient:
         poll_interval = poll_interval if poll_interval is not None else self.poll_interval
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
+        # 载荷分级：limit=60 实测响应体 2.5MB（60 封邮件含 html/text 全文），
+        # 网络抖动时极易 60s 超时或被 RST（curl 28 / 35），且每 4 秒轮询一次
+        # 都在拉 2.5MB，代价过高。改为先小后大：
+        #   第 1 圈 limit=12（新到验证码几乎必在其中，载荷 ~500KB）
+        #   第 2 圈 limit=30
+        #   之后 limit=60（保留原来的"防被挤出前 N 封"能力）
+        tiers = (12, 30, 60)
+        attempt = 0
         while loop.time() < deadline:
             try:
-                mails = await self.list_parsed_mails(jwt, limit=10)
+                limit = tiers[min(attempt // 2, len(tiers) - 1)]
+                attempt += 1
+                mails = await self.list_parsed_mails(jwt, limit=limit)
                 for mail in mails:
                     if after_mail_id is not None:
                         raw_id = mail.get("id")

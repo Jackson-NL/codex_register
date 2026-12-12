@@ -131,6 +131,38 @@ class AccountSub2APIUpload(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class AccountChatGPT2ApiUpload(Base):
+    """ChatGPT2API（gptGrok2api）上传状态（本地持久化）：单实例、每账号一行。
+
+    status 取值：
+    - not_uploaded   从未同步（或本地账号不存在）
+    - uploaded       本次通过 import-api 新写入远端
+    - up_to_date     远端已有相同 access_token（token_preview 后缀比对命中），无需改动
+    - replaced       远端旧 token 条目已删除并重新导入新 token
+    - token_error    本地缺少 access_token，无法上传
+    - error          上传过程报错（删除/导入 HTTP 失败等，见 last_error）
+    """
+
+    __tablename__ = "account_chatgpt2api_uploads"
+    __table_args__ = (
+        UniqueConstraint("account_id", name="uq_account_chatgpt2api_uploads_account"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"), index=True)
+    email: Mapped[str] = mapped_column(String(128), default="", index=True)
+    status: Mapped[str] = mapped_column(String(24), default="not_uploaded", index=True)
+    # 远端把 token 脱敏成 token_preview（前6位...后4位）；比对只能靠后4位。
+    # 这里保存命中/写入时使用的 preview，便于人工核对。
+    token_preview: Mapped[str] = mapped_column(String(64), default="")
+    remote_status: Mapped[str] = mapped_column(String(64), default="")
+    last_error: Mapped[str] = mapped_column(Text, default="")
+    uploaded_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 class GmailSession(Base):
     """SMSBower Mail 临时 Gmail 会话：租一次可复用多次注册。"""
 

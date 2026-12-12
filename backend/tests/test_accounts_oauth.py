@@ -454,7 +454,9 @@ class AccountOAuthRefreshTests(unittest.IsolatedAsyncioTestCase):
 
             oauth.assert_awaited_once_with(
                 proxy="http://127.0.0.1:7890",
-                profile_path="D:/profiles/worker_reg_1",
+                # 不再复用持久 profile：API 层固定传空串，
+                # registrator 会现开临时目录并在结束时删除。
+                profile_path="",
                 headless=False,
                 email="profile@example.com",
                 password="password-1",
