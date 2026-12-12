@@ -56,7 +56,6 @@ export function buildColumns({
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
               <span className="mono">acc_{a.id}</span>
               {a.phone && <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-500">手机</span>}
-              {a.profile_path ? <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-emerald-600">Profile 已绑定</span> : <span className="rounded bg-amber-50 px-1.5 py-0.5 text-amber-700">缺 Profile</span>}
             </div>
           </div>
         );

@@ -476,9 +476,9 @@ export default function CodexOAuth() {
 
   const runForTarget = async (id, payload, signal) => {
     let flow = "direct";
-    setStage("direct", "profile", id, `准备 profile；headless=${payload.headless}`);
-    setStage("direct", "open", id, "打开 OAuth 授权页并复用当前 profile");
-    setStage("direct", "select", id, "确认当前 profile 中的登录账号");
+    setStage("direct", "profile", id, `准备浏览器环境；headless=${payload.headless}`);
+    setStage("direct", "open", id, "打开 OAuth 授权页");
+    setStage("direct", "select", id, "确认登录账号");
     let response;
     try {
       setStage("direct", "exchange", id, "直接 OAuth 授权并等待 token exchange");
@@ -724,11 +724,10 @@ export default function CodexOAuth() {
         pad={false}
       >
         {!accountsOpen ? (
-          <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="grid gap-2 p-3 sm:grid-cols-2 lg:grid-cols-4">
             <MetricCard label="账号总数" value={accountSummary.total} sub="账号管理同源" />
             <MetricCard label="OAuth 候选" value={accountSummary.eligible} sub="Gmail 且符合条件" tone="blue" />
             <MetricCard label="已有 token" value={accountSummary.withRefreshToken} sub="默认跳过" tone="emerald" />
-            <MetricCard label="无 profile" value={accountSummary.withoutProfile} sub="需先补 profile" tone="amber" />
             <MetricCard label="当前页选择" value={selectedVisibleCount} sub={`总选择 ${selectedCount}`} />
           </div>
         ) : (
@@ -747,7 +746,7 @@ export default function CodexOAuth() {
                   label="搜索账号"
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="ID / email / profile_path / plan"
+                  placeholder="ID / email / plan"
                   icon={<Search size={14} />}
                 />
                 <div className="flex items-end">
@@ -758,7 +757,7 @@ export default function CodexOAuth() {
                 <Switch checked={onlyEligible} onChange={setOnlyEligible} disabled={running} label="只看 OAuth 候选" />
                 <div className="flex flex-wrap gap-2 text-[11px] text-slate-500">
                   <span className="rounded bg-slate-100 px-2 py-1">不手动选择时自动拿候选账号</span>
-                  <span className="rounded bg-slate-100 px-2 py-1">候选 = Gmail 来源 + 有 profile + 无 refresh_token</span>
+                  <span className="rounded bg-slate-100 px-2 py-1">候选 = Gmail 来源 + 无 refresh_token</span>
                 </div>
               </div>
             </div>
@@ -777,7 +776,6 @@ export default function CodexOAuth() {
                       <th className="th">ID</th>
                       <th className="th">email</th>
                       <th className="th">邮箱来源</th>
-                      <th className="th">profile</th>
                       <th className="th">OAuth</th>
                       <th className="th">expires</th>
                       <th className="w-16 px-3 py-2" />
@@ -792,7 +790,6 @@ export default function CodexOAuth() {
                           <td className="td mono text-slate-700">{account.id}</td>
                           <td className="td max-w-[190px] truncate text-slate-600" title={account.email || ""}>{account.email || "—"}</td>
                           <td className="td mono text-xs text-slate-500">{oauthMailProvider(account)}</td>
-                          <td className="td max-w-[220px] truncate mono text-slate-500" title={account.profile_path || ""}>{account.profile_path || "—"}</td>
                           <td className="td">
                             <Badge color={eligible ? "info" : "neutral"} dot>{oauthRowStatusLabel(account)}</Badge>
                           </td>

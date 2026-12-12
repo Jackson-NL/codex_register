@@ -1,4 +1,5 @@
 import {
+  ArrowRightLeft,
   Compass,
   Fingerprint,
   KeyRound,
@@ -102,6 +103,24 @@ export const MODULES: WorkspaceModule[] = [
     keywords:
       "relogin recovery refresh token access token rt at 登录 恢复 重登 令牌 更新",
     next: ["accounts", "mfa-codes"],
+  },
+  {
+    id: "credential-convert",
+    path: "/credential-convert",
+    label: "格式转换",
+    group: "security",
+    icon: ArrowRightLeft,
+    description:
+      "把本地账号凭据转换成 sub2api、Claude Code、CPA、Codex 等 12 种下游可直接导入的格式。",
+    shortDescription: "凭据格式互转与导出",
+    capabilities: [
+      "12 种输出格式",
+      "凭据默认掩码预览",
+      "本地转换，不上传",
+    ],
+    keywords:
+      "convert format export sub2api cpa cockpit codex axonhub 9router claude session portable 格式 转换 导出 互转 凭据",
+    next: ["accounts", "account-relogin"],
   },
   {
     id: "codex-oauth",

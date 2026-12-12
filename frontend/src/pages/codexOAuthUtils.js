@@ -655,7 +655,6 @@ export function oauthRowStatusLabel(account = {}) {
   if (provider === "unknown") return "来源未知，已跳过";
   if (provider !== "gmail") return "非 Gmail，已跳过";
   if (String(account.status || "").trim().toLowerCase() === "cooling") return "冷却中，已跳过";
-  if (!account.profile_path) return "缺少 profile，已跳过";
   if (account.has_refresh_token) return "已有 refresh_token，已跳过";
   return "已跳过";
 }
@@ -663,17 +662,13 @@ export function oauthRowStatusLabel(account = {}) {
 export function summarizeOAuthAccounts(accounts = []) {
   return (accounts || []).reduce((summary, account) => {
     summary.total += 1;
-    if (account.profile_path) summary.withProfile += 1;
-    else summary.withoutProfile += 1;
     if (account.has_refresh_token) summary.withRefreshToken += 1;
     if (isOAuthCandidate(account)) summary.eligible += 1;
     return summary;
   }, {
     total: 0,
     eligible: 0,
-    withProfile: 0,
     withRefreshToken: 0,
-    withoutProfile: 0,
   });
 }
 

@@ -15,6 +15,7 @@ const Settings = lazy(() => import("./pages/Settings"));
 const MailConfig = lazy(() => import("./pages/MailConfig"));
 const CodexOAuth = lazy(() => import("./pages/CodexOAuth"));
 const AccountRelogin = lazy(() => import("./pages/AccountRelogin"));
+const CredentialConvert = lazy(() => import("./pages/CredentialConvert"));
 const MfaCodes = lazy(() => import("./pages/MfaCodes"));
 const Admin = lazy(() => import("./pages/Admin"));
 const AdminLoginScreen = lazy(() => import("./pages/Admin").then((module) => ({ default: module.AdminLoginScreen })));
@@ -44,6 +45,7 @@ export default function App() {
               <Route path="/register" element={<Register />} />
               <Route path="/codex-oauth" element={<CodexOAuth />} />
               <Route path="/account-relogin" element={<AccountRelogin />} />
+              <Route path="/credential-convert" element={<CredentialConvert />} />
               <Route path="/mfa-codes" element={<MfaCodes />} />
               <Route path="/accounts" element={<Accounts />} />
               <Route path="/proxies" element={<Proxies />} />

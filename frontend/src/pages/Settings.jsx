@@ -13,6 +13,7 @@ const GROUPS = [
   { key: "refresh", label: "数据刷新" },
   { key: "sms", label: "接码设置" },
   { key: "sub2api", label: "Sub2API" },
+  { key: "chatgpt2api", label: "ChatGPT2API" },
   { key: "oauth", label: "OAuth 接入" },
   { key: "proxy", label: "代理策略" },
   { key: "notify", label: "通知" },
@@ -50,6 +51,12 @@ const FIELD_DEFS = {
     { key: "timeout", label: "请求超时（秒）", type: "number", min: 3, max: 120, desc: "获取分组和上传账号的单次请求超时" },
     { key: "proxy", label: "出口代理", type: "text", desc: "Sub2API 按出口 IP 地区准入，直连常返回 403 REGION_NOT_SUPPORTED。留空=沿用「默认代理」；填 direct 强制直连（自建/内网部署时用）" },
     { key: "group_ids", label: "默认上传分组 ID", type: "text", desc: "逗号分隔，可填多个分组 ID；账号管理上传时默认使用，也可在弹窗临时修改" },
+  ],
+  chatgpt2api: [
+    { key: "base_url", label: "服务地址", type: "text", desc: "gptGrok2api 服务根地址，例如 https://chatgpt2api.example" },
+    { key: "admin_key", label: "管理员 Admin Key", type: "password", desc: "gptGrok2api 的 CHATGPT2API_ADMIN_KEY，通过 X-API-Key 头调用账号列表/删除/导入接口" },
+    { key: "timeout", label: "请求超时（秒）", type: "number", min: 3, max: 120, desc: "拉取远端账号/删除/导入的单次请求超时" },
+    { key: "proxy", label: "出口代理", type: "text", desc: "gptGrok2api 无地区准入，默认直连即可；留空=直连，填代理地址走代理，填 direct 强制直连" },
   ],
   proxy: [
     { key: "testTimeout", label: "测试超时（秒）", type: "number", min: 3, max: 30, desc: "代理连通性测试的等待超时" },
@@ -131,6 +138,15 @@ export default function Settings() {
         group_ids: smsSettings.sub2api_group_ids ?? merged.sub2api.group_ids,
       };
     }
+    if (smsSettings && !form?.chatgpt2api) {
+      merged.chatgpt2api = {
+        ...merged.chatgpt2api,
+        base_url: smsSettings.chatgpt2api_base_url,
+        admin_key: smsSettings.chatgpt2api_has_admin_key ? "••••••••" : "",
+        timeout: smsSettings.chatgpt2api_timeout,
+        proxy: smsSettings.chatgpt2api_proxy ?? merged.chatgpt2api.proxy,
+      };
+    }
     // 注册批次标签走后端配置（.env 持久化）
     if (smsSettings && !form?.general) {
       merged.general = { ...merged.general, registrationTag: smsSettings.registration_tag ?? merged.general.registrationTag ?? "" };
@@ -193,6 +209,16 @@ export default function Settings() {
           body.sub2api_jwt = current.sub2api.jwt;
         }
         await api.settings.put(body);
+      } else if (group === "chatgpt2api") {
+        const body = {
+          chatgpt2api_base_url: current.chatgpt2api.base_url,
+          chatgpt2api_timeout: Number(current.chatgpt2api.timeout),
+          chatgpt2api_proxy: String(current.chatgpt2api.proxy || "").trim(),
+        };
+        if (current.chatgpt2api.admin_key && current.chatgpt2api.admin_key !== "••••••••") {
+          body.chatgpt2api_admin_key = current.chatgpt2api.admin_key;
+        }
+        await api.settings.put(body);
       } else {
         await api.settings.putUi(current);
         if (group === "general") {
@@ -204,7 +230,7 @@ export default function Settings() {
       setSaving(null);
       setSaved((s) => ({ ...s, [group]: Date.now() }));
       setForm(null); // reset form diff after save
-      if (group === "sms" || group === "sub2api") reloadRuntimeSettings();
+      if (group === "sms" || group === "sub2api" || group === "chatgpt2api") reloadRuntimeSettings();
       toast(t("设置已保存"), "success", { detail: `${t("分组")}「${t(GROUPS.find((g) => g.key === group)?.label)}」${t("保存成功")}` });
     } catch (e) {
       setSaving(null);
@@ -234,6 +260,15 @@ export default function Settings() {
         group_ids: smsSettings.sub2api_group_ids ?? "",
       } : defaultVal.sub2api;
       return JSON.stringify(form.sub2api) !== JSON.stringify(base);
+    }
+    if (group === "chatgpt2api") {
+      const base = smsSettings ? {
+        base_url: smsSettings.chatgpt2api_base_url,
+        admin_key: smsSettings.chatgpt2api_has_admin_key ? "••••••••" : "",
+        timeout: smsSettings.chatgpt2api_timeout,
+        proxy: smsSettings.chatgpt2api_proxy ?? "",
+      } : defaultVal.chatgpt2api;
+      return JSON.stringify(form.chatgpt2api) !== JSON.stringify(base);
     }
     return JSON.stringify(form[group]) !== JSON.stringify(serverSettings?.[group] || defaultVal[group]);
   }, [form, serverSettings, smsSettings, group, defaultVal, poolDirty]);

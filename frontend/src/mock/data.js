@@ -329,6 +329,12 @@ export function defaultSettings() {
       proxy: "",
       group_ids: "",
     },
+    chatgpt2api: {
+      base_url: "",
+      admin_key: "",
+      timeout: 30,
+      proxy: "",
+    },
     retention: {
       logDays: 30,
       exportDays: 90,

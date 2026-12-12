@@ -83,6 +83,10 @@ export const api = {
     autoQueue: () => request("/account-relogin/auto-queue", { cache: "no-store" }),
     // 从本地账号库选号建任务：只传 id，凭据由后端读取
     createJobFromAccounts: (body) => POST("/account-relogin/jobs/from-accounts", body, { cache: "no-store" }),
+    // 对任务里某一行重新登录（凭据由后端从库里取，不经浏览器）
+    reloginItem: (id, itemId) => POST(`/account-relogin/jobs/${encodeURIComponent(id)}/items/${encodeURIComponent(itemId)}/relogin`, {}, { cache: "no-store" }),
+    // 按邮箱幂等删除本地账号：有就删，没有也算成功（removed:false）
+    removeLocal: (email) => POST("/account-relogin/remove-local", { email }, { cache: "no-store" }),
   },
 
   accounts: {
@@ -96,6 +100,8 @@ export const api = {
     },
     importData: (body) => POST("/accounts/import", body),
     exportData: (body) => POST("/accounts/export", body),
+    // 任意粘贴/上传的凭据 → 目标格式，不写数据库。
+    convertInput: (body) => POST("/accounts/convert-input", body),
     bulkTag: (body) => POST("/accounts/bulk-tag", body),
     detail: (id) => GET(`/accounts/${id}`),
     batch: (body) => POST("/accounts/batch", body),
@@ -130,7 +136,6 @@ export const api = {
     upload: (body) => POST("/sub2api/upload", body),
     createUploadJob: (body) => POST("/sub2api/upload/jobs", body),
     uploadJob: (jobId) => GET(`/sub2api/upload/jobs/${encodeURIComponent(jobId)}`),
-    syncUploadStatus: (body) => POST("/sub2api/upload-status/sync", body),
     uploadStatus: (params = {}) => {
       const qs = new URLSearchParams();
       if (params.group_ids) qs.set("group_ids", Array.isArray(params.group_ids) ? params.group_ids.join(",") : params.group_ids);
@@ -141,6 +146,22 @@ export const api = {
       qs.set("page_size", String(params.pageSize || 20));
       return GET(`/sub2api/upload-status?${qs.toString()}`);
     },
+  },
+
+  chatgpt2api: {
+    upload: (body) => POST("/chatgpt2api/upload", body),
+    createUploadJob: (body) => POST("/chatgpt2api/upload/jobs", body),
+    uploadJob: (jobId) => GET(`/chatgpt2api/upload/jobs/${encodeURIComponent(jobId)}`),
+    uploadStatus: (params = {}) => {
+      const qs = new URLSearchParams();
+      if (params.status && params.status !== "all") qs.set("status", params.status);
+      if (params.q) qs.set("q", params.q);
+      if (params.accountId) qs.set("account_id", String(params.accountId));
+      qs.set("page", String(params.page || 1));
+      qs.set("page_size", String(params.pageSize || 20));
+      return GET(`/chatgpt2api/upload-status?${qs.toString()}`);
+    },
+    remoteAccounts: (q = "") => GET(`/chatgpt2api/remote-accounts?q=${encodeURIComponent(q || "")}`),
   },
 
   registrations: {
@@ -169,6 +190,8 @@ export const api = {
       return GET(`/registrations/${id}/logs${s ? `?${s}` : ""}`);
     },
     clearLogs: (id) => DEL(`/registrations/${id}/logs`),
+    del: (id) => DEL(`/registrations/${id}`),
+    batchDelete: (ids) => POST("/registrations/batch-delete", { ids }),
     logRedact: () => GET("/registrations/log-redact"),
     setLogRedact: (enabled) => POST("/registrations/log-redact", { enabled }),
   },

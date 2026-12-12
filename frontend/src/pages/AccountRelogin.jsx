@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowRight, CheckCircle2, ChevronDown, Copy, Database, Eye, History, KeyRound, List, LogIn, Plus, RefreshCw, RotateCcw, Save, Settings2, ShieldCheck, Square, Terminal, UserRound, Users } from "lucide-react";
+import { ArrowRight, CheckCircle2, ChevronDown, Copy, Database, Eye, History, KeyRound, List, LogIn, Plus, RefreshCw, RotateCcw, Save, Settings2, ShieldCheck, Square, Terminal, Trash2, UserRound, Users } from "lucide-react";
 import { Badge, Button, Input, Modal } from "../components/ui";
 import { useApp } from "../context/AppContext";
 import { api } from "../api";
@@ -47,8 +47,12 @@ export default function AccountRelogin() {
   // 凭据查看弹框：{ title, fields: [{ label, value }] } —— 用户自己决定是否复制
   const [credView, setCredView] = useState(null);
   const [credLoading, setCredLoading] = useState(false);
+  // 已确认「本地无此账号 / 已删除」的邮箱（job 投影有字段白名单，结果只能存组件里）
+  const [removedEmails, setRemovedEmails] = useState(() => new Set());
   const logEnd = useRef(null);
-  // 最近一次提交的登录资料（仅本组件内存），用于「重试失败账号」；服务端从不保留密码/2FA
+  // 最近一次提交的登录资料（仅本组件内存），用于「重试失败账号」。
+  // 服务端不保留密码；2FA 密钥在重登成功后**会回写账号库**，
+  // 这样下次重登和自动重登队列都不必再人工输入。
   const lastRecordsRef = useRef(null);
   const parsed = useMemo(() => parseReloginAccounts(form), [form]);
   const active = reloginJobActive(job?.status);
@@ -277,6 +281,40 @@ export default function AccountRelogin() {
     finally { setItemBusy(null); }
   };
 
+  // 对某一行重新登录：新建一个只含该账号的任务，凭据由后端从库里取。
+  // 这样「从本地账号选号」建的任务不必手动重新输入密码也能重试。
+  const reloginItem = async (item) => {
+    if (itemBusy || !jobId) return;
+    setItemBusy(item.id);
+    try {
+      const created = projectReloginJob(await api.accountRelogin.reloginItem(jobId, item.id));
+      if (!created?.id) throw new Error("Invalid job response");
+      setJob(created);
+      setJobId(created.id);
+      saveReloginJobId(created.id, jobStorage());
+      reloadHistory();
+      toast(`已为 ${item.email} 提交新的重登任务`, "info");
+    } catch (failure) { toast(safeReloginError(failure), "error"); }
+    finally { setItemBusy(null); }
+  };
+
+  // 删除本地账号：后端幂等——有就删，没有也算成功，因此不先查是否存在。
+  // 结果记在组件状态里（job 投影有字段白名单，塞不进去）。
+  const removeLocalAccount = async (item) => {
+    if (itemBusy) return;
+    setItemBusy(item.id);
+    try {
+      const result = await api.accountRelogin.removeLocal(item.email);
+      setRemovedEmails((prev) => new Set(prev).add(String(item.email).toLowerCase()));
+      toast(
+        result?.removed ? `已删除本地账号 ${item.email}` : "本地没有这个账号，无需删除",
+        result?.removed ? "success" : "info",
+      );
+      reloadHistory();
+    } catch (failure) { toast(safeReloginError(failure), "error"); }
+    finally { setItemBusy(null); }
+  };
+
   const selectJob = (selected) => {
     setJob(selected);
     setJobId(selected.id);
@@ -426,7 +464,7 @@ export default function AccountRelogin() {
               {form.mode === "single" ? <>
                 <Input label="邮箱" type="email" name="relogin-email" autoComplete="off" placeholder="name@example.com" icon={<UserRound size={15} />} value={form.email} onChange={change("email")} disabled={locked} maxLength={254} />
                 <Input label="密码" type="password" name="relogin-password" autoComplete="off" placeholder={t("请输入账号密码")} icon={<KeyRound size={15} />} value={form.password} onChange={change("password")} disabled={locked} maxLength={512} />
-                <Input label="2FA 密钥（可选）" type="password" name="relogin-totp" autoComplete="off" spellCheck={false} placeholder="Base32 TOTP secret" icon={<ShieldCheck size={15} />} value={form.totp_secret} onChange={change("totp_secret")} disabled={locked} maxLength={140} hint="填写长期 TOTP 密钥，不是六位验证码；未启用 2FA 可留空。" />
+                <Input label="2FA 密钥（可选）" type="password" name="relogin-totp" autoComplete="off" spellCheck={false} placeholder="Base32 TOTP secret" icon={<ShieldCheck size={15} />} value={form.totp_secret} onChange={change("totp_secret")} disabled={locked} maxLength={140} hint="填写长期 TOTP 密钥，不是六位验证码；未启用 2FA 可留空。重登成功后该密钥会存进账号库，下次无需再输。" />
               </> : <>
                 <label className="relogin-batch-label"><span>{t("每行一个账号，最多 20 个")}</span>
                   <textarea className="input relogin-batch-input" aria-label={t("批量登录凭据")} autoComplete="off" spellCheck={false} maxLength={18000} value={form.batch} onChange={change("batch")} disabled={locked} placeholder={"email----password----TOTP_SECRET\nemail----password"} style={showBatch ? undefined : { WebkitTextSecurity: "disc" }} />
@@ -514,6 +552,12 @@ export default function AccountRelogin() {
                   {item.has_refresh_token && <Button size="sm" variant="secondary" icon={<Eye size={11} />} disabled={Boolean(itemBusy)} onClick={() => viewCredentials(item, "refresh_token")}>RT</Button>}
                   {item.has_web_session && <Button size="sm" variant="secondary" icon={<Eye size={11} />} disabled={Boolean(itemBusy)} onClick={() => viewCredentials(item, "web")}>session</Button>}
                   {item.has_access_token && <Button size="sm" variant={item.saved_account_id ? "ghost" : "secondary"} icon={item.saved_account_id ? <CheckCircle2 size={11} /> : <Save size={11} />} loading={itemBusy === item.id} disabled={Boolean(itemBusy) || Boolean(item.saved_account_id)} onClick={() => saveAccount(item)}>{item.saved_account_id ? "已保存" : item.save_error ? "重试保存" : "保存账号"}</Button>}
+                  {/* 重新登录：新建只含该账号的任务，凭据由后端从库里取（不经过浏览器） */}
+                  <Button size="sm" variant="secondary" icon={<RotateCcw size={11} />} disabled={Boolean(itemBusy)} onClick={() => reloginItem(item)}>{t("重登")}</Button>
+                  {/* 删除：后端幂等——本地有就删，没有也算成功 */}
+                  {removedEmails.has(String(item.email).toLowerCase())
+                    ? <Button size="sm" variant="ghost" icon={<CheckCircle2 size={11} />} disabled>{t("本地无此账号")}</Button>
+                    : <Button size="sm" variant="ghost" icon={<Trash2 size={11} />} disabled={Boolean(itemBusy)} onClick={() => removeLocalAccount(item)}>{t("删除")}</Button>}
                 </div></td>
               </tr>)}</tbody>
             </table>

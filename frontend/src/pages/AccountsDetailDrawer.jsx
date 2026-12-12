@@ -4,6 +4,7 @@ import { Badge, Button, Tabs, SecretField, Input } from "../components/ui";
 import { accStatus, credState, tokenExpiryText } from "./accountsShared";
 import { fmtAgo, fmtTime } from "../mock/data";
 import { sub2apiUploadBadge, normalizeSub2APIUploadSummary } from "./sub2apiUtils";
+import { CHATGPT2API_UPLOAD_STATUS_META, normalizeChatGPT2APIUploadSummary } from "./chatgpt2apiUtils";
 import { ShieldAlert, KeyRound, Loader2, FileText, RefreshCw, Trash2 } from "lucide-react";
 import { Drawer } from "../components/ui";
 
@@ -20,11 +21,14 @@ export function AccountsDetailDrawer({
   detail, detailData, detailTab, setDetailTab, detailBusy,
   totpInput, setTotpInput, savingTotp, saveTotp,
   onClose, onEditNote, onDelete, onRefreshSingle, refreshBusy,
+  onChatgpt2apiDetail,
 }) {
   if (!detail) return null;
   const cred = credState(detail);
   const sub2api = normalizeSub2APIUploadSummary(detail.sub2api_upload_summary);
   const sub2apiBadge = sub2apiUploadBadge(detail.sub2api_upload_summary);
+  const chatgpt2api = normalizeChatGPT2APIUploadSummary(detail.chatgpt2api_upload_summary);
+  const chatgpt2apiMeta = CHATGPT2API_UPLOAD_STATUS_META[chatgpt2api.status] || { label: chatgpt2api.status, color: "neutral" };
 
   return (
     <Drawer open={!!detail} onClose={onClose} width={680}
@@ -59,7 +63,7 @@ export function AccountsDetailDrawer({
         <div className="p-4">
           {detailTab === "info" && (
             <div className="space-y-4">
-              {/* 资产状态卡片行：凭据 / 2FA / Sub2API / Profile */}
+              {/* 资产状态卡片行：凭据 / 2FA / Sub2API */}
               <div className="grid grid-cols-2 gap-2">
                 <div className="rounded-lg border border-slate-200 bg-white p-3">
                   <div className="text-[11px] text-slate-400">凭据状态</div>
@@ -82,10 +86,17 @@ export function AccountsDetailDrawer({
                   </div>
                 </div>
                 <div className="rounded-lg border border-slate-200 bg-white p-3">
-                  <div className="text-[11px] text-slate-400">浏览器 Profile</div>
-                  <div className="mt-1.5">
-                    {detail.profile_path ? <Badge color="success" dot>已绑定</Badge> : <Badge color="warning" dot>缺失</Badge>}
-                  </div>
+                  <button type="button" className="w-full text-left disabled:cursor-default" disabled={!onChatgpt2apiDetail} onClick={onChatgpt2apiDetail}
+                    title={onChatgpt2apiDetail ? "查看 ChatGPT2API 上传明细" : undefined}>
+                    <div className="flex items-center justify-between">
+                      <div className="text-[11px] text-slate-400">ChatGPT2API</div>
+                      {onChatgpt2apiDetail && <span className="text-[11px] text-blue-600">明细 ›</span>}
+                    </div>
+                    <div className="mt-1.5 flex items-center gap-2">
+                      <Badge color={chatgpt2apiMeta.color} dot>{chatgpt2apiMeta.label}</Badge>
+                      {chatgpt2api.last_error && <span className="truncate text-[11px] text-red-500" title={chatgpt2api.last_error}>{chatgpt2api.last_error}</span>}
+                    </div>
+                  </button>
                 </div>
               </div>
               <div>

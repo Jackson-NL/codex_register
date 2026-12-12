@@ -17,9 +17,29 @@ import { buildColumns, AccountsTable } from "./AccountsTable";
 import { AccountsDetailDrawer } from "./AccountsDetailDrawer";
 import { PLANS, fmtAgo } from "../mock/data";
 import {
-  SUB2API_UPLOAD_STATUS_META, buildSub2APIUploadRequest, classifySub2APIUploadSelection, normalizeSub2APIGroupIds,
-  normalizeSub2APIGroups, normalizeSub2APIUploadJob, normalizeSub2APIUploadSummary, selectSub2APIUploadableIds,
+  SUB2API_UPLOAD_STATUS_META, normalizeSub2APIUploadSummary,
 } from "./sub2apiUtils";
+import {
+  CHATGPT2API_UPLOAD_STATUS_META, chatgpt2apiStatusBucket, normalizeChatGPT2APIUploadSummary,
+} from "./chatgpt2apiUtils";
+import UploadCenterModal from "./UploadCenterModal";
+
+// 导出格式：与后端 credential_convert.OUTPUT_FORMATS 保持一致（12 种）。
+// 顺序与 session.ameng2027.xyz 的「格式转换」下拉一致，便于对照。
+const EXPORT_FORMAT_OPTIONS = [
+  { value: "sub2api", label: "sub2api" },
+  { value: "claude-code", label: "Claude Code" },
+  { value: "claude-session", label: "Claude Session" },
+  { value: "anthropic-api", label: "Anthropic API" },
+  { value: "cpa", label: "CPA" },
+  { value: "cockpit", label: "Cockpit" },
+  { value: "9router", label: "9router" },
+  { value: "codex", label: "Codex" },
+  { value: "axonhub", label: "AxonHub" },
+  { value: "codexmanager", label: "Codex-Manager" },
+  { value: "session", label: "Session" },
+  { value: "portable", label: "通用凭据" },
+];
 
 // 上传结果中并发设置未同步的账号信息（result 字段不一致，或 errors 里带未同步文案）。
 // load_factor 为 None/0 时 Sub2API 会回退到 concurrency，视为可接受，不判未同步。
@@ -62,6 +82,7 @@ export default function Accounts() {
     cred: "all",
     plan: "all",
     sub2api: "all",
+    chatgpt2api: "all",
     rt: "all",
     tag: "all",
   });
@@ -92,25 +113,17 @@ export default function Accounts() {
   const [transferDedup, setTransferDedup] = useState("skip");
   const [transferBusy, setTransferBusy] = useState(false);
   const transferFileRef = useRef(null);
-  const [sub2apiModal, setSub2apiModal] = useState(false);
-  const [sub2apiGroups, setSub2apiGroups] = useState([]);
-  const [sub2apiGroupIds, setSub2apiGroupIds] = useState([]);
-  const [sub2apiGroupIdsInput, setSub2apiGroupIdsInput] = useState("");
-  const [sub2apiConcurrency, setSub2apiConcurrency] = useState(3);
-  const [sub2apiGroupsLoading, setSub2apiGroupsLoading] = useState(false);
-  const [sub2apiGroupsError, setSub2apiGroupsError] = useState("");
-  const [sub2apiBusy, setSub2apiBusy] = useState(false);
-  const [sub2apiUploadJob, setSub2apiUploadJob] = useState(null);
-  const [sub2apiResult, setSub2apiResult] = useState(null);
-  const sub2apiSelectionDirty = useRef(false);
-  const [sub2apiSyncModal, setSub2apiSyncModal] = useState(false);
-  const [sub2apiSyncBusy, setSub2apiSyncBusy] = useState(false);
-  const [sub2apiSyncResult, setSub2apiSyncResult] = useState(null);
+  // 「上传到下游」统一弹窗：Sub2API / ChatGPT2API 两个目标共用一份状态与一次提交，
+  // 原先这里是 19 个上传态 + 6 个 handler + 4 个 memo，已全部移入 UploadCenterModal。
+  const [uploadCenterOpen, setUploadCenterOpen] = useState(false);
   const [sub2apiDetailAccount, setSub2apiDetailAccount] = useState(null);
   const [sub2apiDetailRows, setSub2apiDetailRows] = useState([]);
   const [sub2apiDetailLoading, setSub2apiDetailLoading] = useState(false);
   const [sub2apiDetailError, setSub2apiDetailError] = useState("");
-  const [sub2apiUploadOptions, setSub2apiUploadOptions] = useState({ onlyNotUploaded: false, overwriteExisting: true, includeTokenError: false });
+  const [chatgpt2apiDetailAccount, setChatgpt2apiDetailAccount] = useState(null);
+  const [chatgpt2apiDetailRows, setChatgpt2apiDetailRows] = useState([]);
+  const [chatgpt2apiDetailLoading, setChatgpt2apiDetailLoading] = useState(false);
+  const [chatgpt2apiDetailError, setChatgpt2apiDetailError] = useState("");
 
   // ---------- 账号信息刷新（与「刷新列表」区分） ----------
   const refreshSingleRef = useRef(null); // 由 AccountsRefreshPanel 注册
@@ -120,35 +133,7 @@ export default function Accounts() {
     setRefreshSingleBusyId(busyId || null);
   };
 
-  useEffect(() => {
-    if (!sub2apiModal && !sub2apiSyncModal) return undefined;
-    let alive = true;
-    setSub2apiGroupsLoading(true);
-    setSub2apiGroupsError("");
-    api.sub2api.groups()
-      .then((payload) => {
-        if (!alive) return;
-        const groups = normalizeSub2APIGroups(payload);
-        setSub2apiGroups(groups);
-        setSub2apiGroupIds((current) => current.length ? current : (groups[0] ? [groups[0].id] : []));
-        setSub2apiGroupIdsInput((current) => current || (groups[0] ? String(groups[0].id) : ""));
-      })
-      .catch((err) => {
-        if (alive) setSub2apiGroupsError(err?.message || "Sub2API 分组加载失败");
-      })
-      .finally(() => {
-        if (alive) setSub2apiGroupsLoading(false);
-      });
-    return () => { alive = false; };
-  }, [sub2apiModal, sub2apiSyncModal]);
-
-  useEffect(() => {
-    if (!sub2apiModal || !sub2apiSettings || sub2apiSelectionDirty.current) return;
-    const configuredGroupIds = normalizeSub2APIGroupIds(sub2apiSettings.sub2api_group_ids);
-    if (!configuredGroupIds.length) return;
-    setSub2apiGroupIds(configuredGroupIds);
-    setSub2apiGroupIdsInput(configuredGroupIds.join(", "));
-  }, [sub2apiModal, sub2apiSettings]);
+  // 分组拉取与 settings 预填已随弹窗搬入 UploadCenterModal（只在勾选 Sub2API 时才请求）。
 
   const rows = useMemo(() => {
     if (!raw) return [];
@@ -169,6 +154,16 @@ export default function Accounts() {
         if (filters.sub2api === "not_uploaded" && s.status !== "not_uploaded") return false;
         if (filters.sub2api === "error" && s.status !== "error") return false;
         if (filters.sub2api === "token_error" && !(s.status === "error" && s.last_error && s.last_error.includes("No access token available"))) return false;
+      }
+      if (filters.chatgpt2api !== "all") {
+        const bucket = chatgpt2apiStatusBucket(normalizeChatGPT2APIUploadSummary(a.chatgpt2api_upload_summary).status);
+        // token_error 是异常里的特例（缺 access_token），单独可筛。
+        if (filters.chatgpt2api === "token_error") {
+          const s = normalizeChatGPT2APIUploadSummary(a.chatgpt2api_upload_summary);
+          if (s.status !== "token_error") return false;
+        } else if (bucket !== filters.chatgpt2api) {
+          return false;
+        }
       }
       if (filters.rt === "with_rt" && !a.has_refresh_token) return false;
       if (filters.rt === "no_rt" && a.has_refresh_token) return false;
@@ -202,7 +197,6 @@ export default function Accounts() {
       withAt: count((a) => a.has_access_token),
       withRt: count((a) => a.has_refresh_token),
       problem: count((a) => credentialFilter(a) === "abnormal"),
-      missingProfile: count((a) => !a.profile_path),
     };
   }, [raw, rows.length]);
   useEffect(() => setPage(1), [q, filters]);
@@ -292,12 +286,15 @@ export default function Accounts() {
   };
 
   const doBatchDelete = async (ids) => {
+    if (!ids || !ids.length) return;
     setDeleting(true);
     try {
-      const results = await Promise.allSettled(ids.map((id) => api.accounts.del(id)));
-      const ok = results.filter((r) => r.status === "fulfilled").length;
-      toast(`删除完成: 成功 ${ok} / 失败 ${results.length - ok}`, ok === results.length ? "success" : "warning");
+      // 走后端单次批量接口：一次请求、单事务提交，避免 N 次往返。
+      const res = await api.accounts.batch({ ids, action: "delete" });
+      const n = res?.count ?? ids.length;
+      toast(`已删除 ${n} 个账号`, "success");
       setSelected([]);
+      setConfirmDelete(null);
       reload();
     } catch (e) {
       toast(`批量删除失败: ${e.message}`, "error");
@@ -475,63 +472,13 @@ export default function Accounts() {
     }
   };
 
-  const openSub2API = () => {
+  // 「上传到下游」统一入口：只做前置校验并打开弹窗，分组/并发/过滤/进度/结果全部归弹窗。
+  const openUploadCenter = () => {
     if (selected.length === 0) {
       toast("请先选择要上传的账号", "warning");
       return;
     }
-    sub2apiSelectionDirty.current = false;
-    const configuredGroupIds = normalizeSub2APIGroupIds(sub2apiSettings?.sub2api_group_ids);
-    setSub2apiGroupIds(configuredGroupIds);
-    setSub2apiGroupIdsInput(configuredGroupIds.join(", "));
-    setSub2apiConcurrency(3);
-    setSub2apiResult(null);
-    setSub2apiGroupsError("");
-    setSub2apiModal(true);
-  };
-
-  const closeSub2API = () => {
-    if (sub2apiBusy) return;
-    setSub2apiModal(false);
-    setSub2apiResult(null);
-    setSub2apiUploadJob(null);
-  };
-
-  const openSub2apiSync = () => {
-    sub2apiSelectionDirty.current = false;
-    const configuredGroupIds = normalizeSub2APIGroupIds(sub2apiSettings?.sub2api_group_ids);
-    setSub2apiGroupIds(configuredGroupIds);
-    setSub2apiGroupIdsInput(configuredGroupIds.join(", "));
-    setSub2apiSyncResult(null);
-    setSub2apiGroupsError("");
-    setSub2apiSyncModal(true);
-  };
-
-  const closeSub2apiSync = () => {
-    if (sub2apiSyncBusy) return;
-    setSub2apiSyncModal(false);
-    setSub2apiSyncResult(null);
-  };
-
-  const doSub2apiSync = async () => {
-    const groupIds = sub2apiGroupIdsInput.trim()
-      ? normalizeSub2APIGroupIds(sub2apiGroupIdsInput)
-      : normalizeSub2APIGroupIds(sub2apiGroupIds);
-    if (groupIds.length === 0) {
-      toast("请至少指定一个有效的 Sub2API 分组 ID", "warning");
-      return;
-    }
-    setSub2apiSyncBusy(true);
-    try {
-      const result = await api.sub2api.syncUploadStatus({ group_ids: groupIds });
-      setSub2apiSyncResult(result);
-      toast(`Sub2API 状态同步完成：上传 ${result.uploaded} / 未上传 ${result.not_uploaded} / No access token ${result.token_error} / 远端异常 ${result.remote_error}`, "success");
-      reload();
-    } catch (err) {
-      toast(`Sub2API 状态同步失败: ${err.message}`, "error");
-    } finally {
-      setSub2apiSyncBusy(false);
-    }
+    setUploadCenterOpen(true);
   };
 
   const openSub2apiDetail = async (a) => {
@@ -551,81 +498,23 @@ export default function Accounts() {
   // 让 columns(useMemo)与详情抽屉在 openSub2apiDetail 定义前也能安全引用
   openSub2apiDetailRef.current = openSub2apiDetail;
 
-  const doSub2APIUpload = async () => {
-    const uploadSelection = selectSub2APIUploadableIds(raw || [], selected);
-    if (!uploadSelection.ids.length) {
-      toast("所选账号缺少 access token，无法上传", "warning");
-      return;
-    }
-    const groupIds = sub2apiGroupIdsInput.trim()
-      ? normalizeSub2APIGroupIds(sub2apiGroupIdsInput)
-      : normalizeSub2APIGroupIds(sub2apiGroupIds);
-    if (groupIds.length === 0) {
-      toast("请至少指定一个有效的 Sub2API 目标分组 ID", "warning");
-      return;
-    }
-    setSub2apiBusy(true);
-    setSub2apiUploadJob(null);
+  // ChatGPT2API 上传明细（弹窗本身保留：数据形状是单条目卡片，与 Sub2API 的分组表格不同）
+  const openChatgpt2apiDetail = async (a) => {
+    setChatgpt2apiDetailAccount(a);
+    setChatgpt2apiDetailRows([]);
+    setChatgpt2apiDetailError("");
+    setChatgpt2apiDetailLoading(true);
     try {
-      const created = await api.sub2api.createUploadJob(buildSub2APIUploadRequest(uploadSelection.ids, groupIds, sub2apiConcurrency, sub2apiUploadOptions));
-      let job = normalizeSub2APIUploadJob(created);
-      setSub2apiUploadJob(job);
-      while (job.status === "pending" || job.status === "running") {
-        await new Promise((resolve) => setTimeout(resolve, 750));
-        job = normalizeSub2APIUploadJob(await api.sub2api.uploadJob(created.job_id));
-        setSub2apiUploadJob(job);
-      }
-      if (job.status !== "completed" || !job.result) {
-        throw new Error(job.error || "Sub2API 上传任务失败");
-      }
-      const result = job.result;
-      setSub2apiResult(result);
-      const skippedNote = result.skipped && result.skipped.length ? ` / 过滤跳过 ${result.skipped.length}` : "";
-      toast(
-        `Sub2API 上传完成：成功 ${result.success} / 失败 ${result.failed}${uploadSelection.skipped.length ? ` / 跳过缺少 AT ${uploadSelection.skipped.length}` : ""}${skippedNote}`,
-        result.failed > 0 || uploadSelection.skipped.length > 0 || (result.skipped && result.skipped.length) ? "warning" : "success",
-      );
-      reload();
+      const res = await api.chatgpt2api.uploadStatus({ accountId: a.id, pageSize: 100 });
+      setChatgpt2apiDetailRows(res.items || []);
     } catch (err) {
-      toast(`Sub2API 上传失败: ${err.message}`, "error");
+      setChatgpt2apiDetailError(err?.message || "加载 ChatGPT2API 上传明细失败");
     } finally {
-      setSub2apiBusy(false);
+      setChatgpt2apiDetailLoading(false);
     }
   };
-
-  const activeSub2APIGroupIds = sub2apiGroupIdsInput.trim()
-    ? normalizeSub2APIGroupIds(sub2apiGroupIdsInput)
-    : normalizeSub2APIGroupIds(sub2apiGroupIds);
-  const sub2apiUploadSelection = useMemo(
-    () => selectSub2APIUploadableIds(raw || [], selected),
-    [raw, selected],
-  );
-  const sub2apiSummaryByAccountId = useMemo(() => {
-    const map = {};
-    for (const a of raw || []) map[Number(a.id)] = a.sub2api_upload_summary;
-    return map;
-  }, [raw]);
-  const sub2apiUploadCounts = useMemo(
-    () => classifySub2APIUploadSelection(raw || [], selected, sub2apiSummaryByAccountId),
-    [raw, selected, sub2apiSummaryByAccountId],
-  );
-  const sub2apiResultActions = useMemo(() => {
-    const counts = { created: 0, updated: 0, other: 0 };
-    for (const item of sub2apiResult?.results || []) {
-      if (item.action === "created") counts.created += 1;
-      else if (item.action === "updated") counts.updated += 1;
-      else counts.other += 1;
-    }
-    return counts;
-  }, [sub2apiResult]);
-
-  const toggleSub2APIGroup = (groupId) => {
-    sub2apiSelectionDirty.current = true;
-    const current = activeSub2APIGroupIds;
-    const next = current.includes(groupId) ? current.filter((id) => id !== groupId) : [...current, groupId];
-    setSub2apiGroupIds(next);
-    setSub2apiGroupIdsInput(next.join(", "));
-  };
+  const chatgpt2apiDetailRef = useRef(null);
+  chatgpt2apiDetailRef.current = openChatgpt2apiDetail;
 
   // 详情抽屉里的「刷新信息」：复用单账号刷新
   const drawerRefreshBusy = refreshSingleBusyId === detail?.id;
@@ -642,12 +531,12 @@ export default function Accounts() {
               <ShieldCheck size={13} /> AccountOps
             </div>
             <h1 className="mt-1 text-lg font-semibold text-slate-900">账号管理</h1>
-            <p className="mt-1 text-xs text-slate-500">集中查看账号、OAuth 凭据、2FA 和 profile 状态；列表只展示脱敏值。</p>
+            <p className="mt-1 text-xs text-slate-500">集中查看账号、OAuth 凭据和 2FA 状态；列表只展示脱敏值。</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <StatPill label="账号总数" value={stats.total} tone="blue" helper={`当前筛选 ${stats.filtered}`} onClick={() => { setFilters((f) => ({ ...f, cred: "all", health: "all" })); }} active={filters.cred === "all" && filters.health === "all"} />
             <StatPill label="已保存 AT / RT" value={`${stats.withAt}/${stats.withRt}`} tone="emerald" helper="可复制完整值" />
-            <StatPill label="凭据异常" value={stats.problem} tone="red" helper={`缺 Profile ${stats.missingProfile}`} onClick={() => setFilter("cred", "abnormal")} active={filters.cred === "abnormal"} />
+            <StatPill label="凭据异常" value={stats.problem} tone="red" helper="缺 AT 或已过期" onClick={() => setFilter("cred", "abnormal")} active={filters.cred === "abnormal"} />
           </div>
         </div>
       </div>
@@ -672,10 +561,9 @@ export default function Accounts() {
         savedViews={savedViews}
         onSaveView={() => setSavingView(true)}
         onApplyView={applyView}
-        onSub2apiSync={openSub2apiSync}
         onImport={() => openTransfer("import")}
         onExport={() => openTransfer("export")}
-        onSub2apiUpload={openSub2API}
+        onUpload={openUploadCenter}
       />
 
       {/* 数据表 */}
@@ -701,7 +589,9 @@ export default function Accounts() {
         <BatchActionBar
           selected={selected}
           onBatchAction={setBatchAction}
-          onSub2apiUpload={openSub2API}
+          onUpload={openUploadCenter}
+          onBatchDelete={() => setConfirmDelete({ kind: "batch", ids: [...selected] })}
+          busy={deleting}
           onCancel={() => setSelected([])}
         />
       </Panel>
@@ -756,92 +646,6 @@ export default function Accounts() {
             {!selected.length && <div className="text-xs text-red-600">请先在账号列表勾选账号，再下载导出文件。</div>}
           </div>
         )}
-      </Modal>
-
-      <Modal
-        open={sub2apiModal}
-        onClose={closeSub2API}
-        title="上传到 Sub2API"
-        width={560}
-        footer={
-          <>
-            <Button variant="secondary" onClick={closeSub2API} disabled={sub2apiBusy}>关闭</Button>
-            {sub2apiResult && <Button variant="secondary" icon={<RefreshCw size={13} />} onClick={() => { setSub2apiResult(null); setSub2apiUploadJob(null); }} disabled={sub2apiBusy}>重新上传</Button>}
-            {!sub2apiResult && <Button icon={<Upload size={13} />} onClick={doSub2APIUpload} loading={sub2apiBusy} disabled={!activeSub2APIGroupIds.length || sub2apiGroupsLoading}>开始上传</Button>}
-          </>
-        }>
-        <Sub2apiUploadBody
-          groups={sub2apiGroups} groupsLoading={sub2apiGroupsLoading} groupsError={sub2apiGroupsError}
-          groupIdsInput={sub2apiGroupIdsInput} setGroupIdsInput={(v) => { sub2apiSelectionDirty.current = true; setSub2apiGroupIdsInput(v); }}
-          activeGroupIds={activeSub2APIGroupIds} toggleGroup={toggleSub2APIGroup}
-          concurrency={sub2apiConcurrency} setConcurrency={setSub2apiConcurrency}
-          uploadSelection={sub2apiUploadSelection} uploadCounts={sub2apiUploadCounts}
-          uploadOptions={sub2apiUploadOptions} setUploadOptions={setSub2apiUploadOptions}
-          uploadJob={sub2apiUploadJob} result={sub2apiResult} resultActions={sub2apiResultActions}
-        />
-      </Modal>
-
-      {/* 同步 Sub2API 状态 */}
-      <Modal
-        open={sub2apiSyncModal}
-        onClose={closeSub2apiSync}
-        title="同步 Sub2API 状态"
-        width={560}
-        footer={
-          <>
-            <Button variant="secondary" onClick={closeSub2apiSync} disabled={sub2apiSyncBusy}>关闭</Button>
-            <Button icon={sub2apiSyncBusy ? <Loader2 size={13} className="animate-spin" /> : <RefreshCw size={13} />} onClick={doSub2apiSync} loading={sub2apiSyncBusy} disabled={!activeSub2APIGroupIds.length || sub2apiGroupsLoading}>开始同步</Button>
-          </>
-        }>
-        <div className="space-y-4">
-          <div className="rounded-md border border-blue-100 bg-blue-50/60 p-3 text-xs leading-relaxed text-blue-800">
-            拉取所选分组的远端 Sub2API 账号，按邮箱（小写）匹配本地账号，把「已上传 / 未上传 / No access token / 远端异常 / 分组不匹配」写入本地并持久化。之后无需再次同步也能看到上次上传结果；同步只是刷新远端状态。
-          </div>
-          {sub2apiGroupsLoading ? (
-            <div className="text-xs text-slate-400">正在加载 Sub2API 分组...</div>
-          ) : null}
-          {sub2apiGroupsError && (
-            <div className="rounded-md border border-red-100 bg-red-50 p-3 text-xs leading-relaxed text-red-700">{sub2apiGroupsError}。仍可直接输入分组 ID。</div>
-          )}
-          {sub2apiGroups.length > 0 && (
-            <div>
-              <div className="mb-1 text-xs font-medium text-slate-600">选择要同步的分组</div>
-              <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-2">
-                {sub2apiGroups.map((group) => (
-                  <label key={group.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50">
-                    <input type="checkbox" checked={activeSub2APIGroupIds.includes(group.id)} onChange={() => toggleSub2APIGroup(group.id)} />
-                    <span>{group.name}</span>
-                    <span className="ml-auto text-slate-400">#{group.id}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
-          <Input
-            label="指定分组 ID（可填多个）"
-            type="text"
-            value={sub2apiGroupIdsInput}
-            onChange={(event) => {
-              sub2apiSelectionDirty.current = true;
-              setSub2apiGroupIdsInput(event.target.value);
-            }}
-            placeholder="例如 42, 43, 108"
-          />
-          <div className="text-[11px] text-slate-400">同步会为每个本地账号 × 每个目标分组写入一条状态；重复同步走更新，不会重复插入。</div>
-          {sub2apiSyncResult && (
-            <div className="space-y-3 border-t border-slate-100 pt-4">
-              <div className="grid grid-cols-4 gap-2 text-center">
-                <div className="rounded-md bg-emerald-50 px-2 py-2"><div className="text-lg font-semibold text-emerald-700">{sub2apiSyncResult.uploaded}</div><div className="text-[11px] text-emerald-600">已上传</div></div>
-                <div className="rounded-md bg-slate-50 px-2 py-2"><div className="text-lg font-semibold text-slate-700">{sub2apiSyncResult.not_uploaded}</div><div className="text-[11px] text-slate-500">未上传</div></div>
-                <div className="rounded-md bg-red-50 px-2 py-2"><div className="text-lg font-semibold text-red-700">{sub2apiSyncResult.token_error}</div><div className="text-[11px] text-red-600">No access token</div></div>
-                <div className="rounded-md bg-amber-50 px-2 py-2"><div className="text-lg font-semibold text-amber-700">{sub2apiSyncResult.remote_error}</div><div className="text-[11px] text-amber-600">远端异常</div></div>
-              </div>
-              <div className="text-[11px] text-slate-500">
-                本地账号 {sub2apiSyncResult.total_local} · 匹配远端 {sub2apiSyncResult.matched_remote} · 上传异常 {sub2apiSyncResult.uploaded_error} · 分组不匹配 {sub2apiSyncResult.group_mismatch}
-              </div>
-            </div>
-          )}
-        </div>
       </Modal>
 
       {/* Sub2API 上传明细 */}
@@ -899,6 +703,45 @@ export default function Accounts() {
         )}
       </Modal>
 
+      {/* ChatGPT2API 上传明细 */}
+      <Modal
+        open={!!chatgpt2apiDetailAccount}
+        onClose={() => setChatgpt2apiDetailAccount(null)}
+        title={chatgpt2apiDetailAccount ? `ChatGPT2API 上传明细 · ${chatgpt2apiDetailAccount.email || chatgpt2apiDetailAccount.phone || `acc_${chatgpt2apiDetailAccount.id}`}` : ""}
+        width={620}
+        footer={<>
+          <Button variant="secondary" onClick={() => setChatgpt2apiDetailAccount(null)}>关闭</Button>
+          <Button variant="secondary" icon={<RefreshCw size={13} />} onClick={() => chatgpt2apiDetailAccount && openChatgpt2apiDetail(chatgpt2apiDetailAccount)}>刷新</Button>
+        </>}>
+        {chatgpt2apiDetailLoading ? (
+          <div className="py-8 text-center text-xs text-slate-400"><Loader2 size={16} className="mx-auto mb-2 animate-spin" />正在加载上传明细…</div>
+        ) : chatgpt2apiDetailError ? (
+          <div className="rounded-md border border-red-100 bg-red-50 p-3 text-xs leading-relaxed text-red-700">{chatgpt2apiDetailError}</div>
+        ) : chatgpt2apiDetailRows.length === 0 ? (
+          <div className="py-8 text-center text-xs text-slate-400">暂无上传记录（尚未同步或从未上传）。</div>
+        ) : (
+          <div className="space-y-2">
+            {chatgpt2apiDetailRows.map((row) => {
+              const meta = CHATGPT2API_UPLOAD_STATUS_META[row.status] || { label: row.status, color: "neutral" };
+              return (
+                <div key={row.id} className="rounded-md border border-slate-200 px-3 py-2.5 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <Badge color={meta.color} dot>{meta.label}</Badge>
+                    <span className="text-[11px] text-slate-400">核验 {row.verified_at ? fmtAgo(new Date(row.verified_at).getTime()) : "—"}</span>
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-0.5 text-[11px] text-slate-500">
+                    <span>远端 token：<span className="mono">{row.token_preview || "—"}</span></span>
+                    {row.remote_status && <span>远端状态：{row.remote_status}</span>}
+                    <span>上传 {row.uploaded_at ? fmtAgo(new Date(row.uploaded_at).getTime()) : "—"}</span>
+                  </div>
+                  {row.last_error && <div className="mt-1 break-all text-[11px] text-red-600">{row.last_error}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Modal>
+
       {/* 保存视图 */}
       <Modal open={savingView} onClose={() => setSavingView(false)} title="保存当前视图" width={400}
         footer={<><Button variant="secondary" onClick={() => setSavingView(false)}>取消</Button><Button onClick={saveView}>保存</Button></>}>
@@ -943,6 +786,17 @@ export default function Accounts() {
         </div>
       </Modal>
 
+      {/* 上传到下游：一个弹窗同时分发 Sub2API / ChatGPT2API（两目标独立任务、并行执行） */}
+      <UploadCenterModal
+        open={uploadCenterOpen}
+        onClose={() => setUploadCenterOpen(false)}
+        accounts={raw || []}
+        selectedIds={selected}
+        settings={sub2apiSettings}
+        toast={toast}
+        onUploaded={reload}
+      />
+
       {/* 编辑元数据 */}
       <Modal open={!!editAccount} onClose={() => setEditAccount(null)} title={`编辑元数据 · acc_${editAccount?.id}`} width={440}
         footer={<><Button variant="secondary" onClick={() => setEditAccount(null)}>取消</Button><Button onClick={saveNote}>保存</Button></>}>
@@ -966,174 +820,9 @@ export default function Accounts() {
         onDelete={() => { setConfirmDelete({ kind: "single", account: detail }); setDetail(null); }}
         onRefreshSingle={drawerRefresh}
         refreshBusy={drawerRefreshBusy}
+        onChatgpt2apiDetail={() => chatgpt2apiDetailRef.current?.(detail)}
       />
     </div>
   );
 }
 
-// Sub2API 上传弹窗主体（本文件内部小组件，逻辑原样搬移）
-function Sub2apiUploadBody({
-  groups, groupsLoading, groupsError,
-  groupIdsInput, setGroupIdsInput, activeGroupIds, toggleGroup,
-  concurrency, setConcurrency,
-  uploadSelection, uploadCounts, uploadOptions, setUploadOptions,
-  uploadJob, result, resultActions,
-}) {
-  return (
-    <div className="space-y-4">
-      <div className="rounded-md border border-blue-100 bg-blue-50/60 p-3 text-xs leading-relaxed text-blue-800">
-        将所选账号一次上传到多个指定的 Sub2API 分组。每个账号只创建一次，后端通过 group_ids 同时绑定多个分组；有 access token 的账号即可上传，若同时有 refresh_token / id_token 则保留完整 OAuth 自动续期能力。
-      </div>
-      <div className="flex items-center justify-between rounded-md bg-slate-50 px-3 py-3 text-[13px] text-slate-600">
-        <span>待上传账号</span>
-        <div className="flex flex-wrap justify-end gap-2">
-          <Badge color={uploadSelection.ids.length ? "info" : "warning"} dot>{uploadSelection.ids.length ? `可上传 ${uploadSelection.ids.length} 个` : "无可上传账号"}</Badge>
-          {uploadSelection.skipped.length > 0 && <Badge color="warning" dot>缺少 AT 跳过 {uploadSelection.skipped.length} 个</Badge>}
-        </div>
-      </div>
-      <div className="rounded-md border border-slate-200 p-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-          <span className="text-[13px] text-slate-600">已选账号上传状态（本地记录）</span>
-          <div className="flex flex-wrap justify-end gap-2">
-            <Badge color={uploadCounts.uploaded ? "success" : "neutral"} dot>已上传 {uploadCounts.uploaded}</Badge>
-            <Badge color={uploadCounts.notUploaded ? "info" : "neutral"} dot>未上传 {uploadCounts.notUploaded}</Badge>
-            <Badge color={uploadCounts.error ? "danger" : "neutral"} dot>异常 {uploadCounts.error}</Badge>
-            {uploadCounts.tokenIncomplete > 0 && <Badge color="warning" dot>缺少 AT {uploadCounts.tokenIncomplete}</Badge>}
-          </div>
-        </div>
-        <div className="mt-2.5 flex flex-wrap gap-x-4 gap-y-1.5 text-xs text-slate-600">
-          <label className="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" checked={uploadOptions.onlyNotUploaded} onChange={(e) => setUploadOptions((o) => ({ ...o, onlyNotUploaded: e.target.checked }))} />
-            只上传未上传
-          </label>
-          <label className="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" checked={uploadOptions.overwriteExisting} onChange={(e) => setUploadOptions((o) => ({ ...o, overwriteExisting: e.target.checked }))} />
-            覆盖更新已上传账号
-          </label>
-          <label className="flex cursor-pointer items-center gap-1.5">
-            <input type="checkbox" checked={uploadOptions.includeTokenError} onChange={(e) => setUploadOptions((o) => ({ ...o, includeTokenError: e.target.checked }))} />
-            包含 No access token 账号重传
-          </label>
-        </div>
-        <div className="mt-1.5 text-[11px] text-slate-400">按上次同步的本地记录过滤；勾选「只上传未上传」后，任一目标分组已上传的账号都会被跳过。</div>
-      </div>
-      {groupsLoading ? (
-        <div className="text-xs text-slate-400">正在加载 Sub2API 分组...</div>
-      ) : null}
-      {groupsError && (
-        <div className="rounded-md border border-red-100 bg-red-50 p-3 text-xs leading-relaxed text-red-700">{groupsError}。仍可直接输入目标分组 ID。</div>
-      )}
-      {groups.length > 0 && (
-        <div>
-          <div className="mb-1 text-xs font-medium text-slate-600">选择目标分组</div>
-          <div className="max-h-36 space-y-1 overflow-y-auto rounded-md border border-slate-200 p-2">
-            {groups.map((group) => (
-              <label key={group.id} className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-xs text-slate-700 hover:bg-slate-50">
-                <input type="checkbox" checked={activeGroupIds.includes(group.id)} onChange={() => toggleGroup(group.id)} />
-                <span>{group.name}</span>
-                <span className="ml-auto text-slate-400">#{group.id}</span>
-              </label>
-            ))}
-          </div>
-        </div>
-      )}
-      <Input
-        label="指定分组 ID（可填多个）"
-        type="text"
-        value={groupIdsInput}
-        onChange={setGroupIdsInput}
-        placeholder="例如 42, 43, 108"
-      />
-      <Input
-        label="账号并发数"
-        type="number"
-        min={1}
-        max={20}
-        value={concurrency}
-        onChange={(event) => setConcurrency(event.target.value)}
-        hint="该值会写入 Sub2API 账号 concurrency 字段（范围 1–20）。"
-      />
-      <div className="text-[11px] text-slate-400">默认并发数为 3，可在此临时调整。可勾选分组或输入逗号分隔的 ID；已有远端账号会复用并保留原分组，再合并本次目标分组。</div>
-      {uploadJob && !result && (
-        <div className="min-h-[126px] rounded-md border border-blue-200 bg-blue-50/50 p-3" aria-live="polite">
-          <div className="flex items-center justify-between gap-3 text-xs text-slate-600">
-            <span className="font-medium">上传进度</span>
-            <span className="tnum font-semibold text-blue-700">{uploadJob.progress}%</span>
-          </div>
-          <div className="mt-2 h-2 overflow-hidden rounded-full bg-blue-100">
-            <div className="h-full rounded-full bg-blue-600 transition-[width] duration-300" style={{ width: `${uploadJob.progress}%` }} />
-          </div>
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-500">
-            <span>已处理 {uploadJob.processed} / {uploadJob.total}</span>
-            <span className="text-emerald-700">成功 {uploadJob.success}</span>
-            <span className="text-red-700">失败 {uploadJob.failed}</span>
-          </div>
-          <div className="mt-2 truncate text-[11px] text-slate-500" title={uploadJob.current_email}>
-            当前账号：{uploadJob.current_email || (uploadJob.status === "pending" ? "准备中" : "处理中")}
-          </div>
-          {uploadJob.error && <div className="mt-2 text-xs text-red-700">{uploadJob.error}</div>}
-        </div>
-      )}
-      {result && (
-        <div className="space-y-3 border-t border-slate-100 pt-4">
-          <div className="grid grid-cols-3 gap-2 text-center">
-            <div className="rounded-md bg-emerald-50 px-2 py-2"><div className="text-lg font-semibold text-emerald-700">{result.success}</div><div className="text-[11px] text-emerald-600">成功</div></div>
-            <div className="rounded-md bg-red-50 px-2 py-2"><div className="text-lg font-semibold text-red-700">{result.failed}</div><div className="text-[11px] text-red-600">失败</div></div>
-            <div className="rounded-md bg-slate-50 px-2 py-2"><div className="text-lg font-semibold text-slate-700">{result.count}</div><div className="text-[11px] text-slate-500">处理</div></div>
-          </div>
-          {(result.skipped || []).length > 0 && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-800">
-              <div className="font-medium">按过滤规则跳过 {result.skipped.length} 个账号：</div>
-              <div className="mt-1 max-h-24 space-y-0.5 overflow-y-auto">
-                {result.skipped.slice(0, 20).map((item, index) => (
-                  <div key={`${item.account_id}-${index}`}>{item.account_id} · {item.email || "本地账号"} · {item.reason}</div>
-                ))}
-              </div>
-            </div>
-          )}
-          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500">
-            <span>新建 {resultActions.created}</span>
-            <span>更新 {resultActions.updated}</span>
-            {resultActions.other > 0 && <span>其他成功 {resultActions.other}</span>}
-            <span>目标分组 {Array.isArray(result.group_ids) ? result.group_ids.join(", ") : "—"}</span>
-          </div>
-          {(result.results || []).length > 0 && (
-            <div className="rounded-md border border-emerald-100 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-800">
-              <div className="font-medium">已完成账号</div>
-              <div className="mt-1 max-h-28 space-y-0.5 overflow-y-auto">
-                {result.results.slice(0, 20).map((item, index) => {
-                  const targetGroups = Array.isArray(item.group_ids) ? item.group_ids.join(", ") : "—";
-                  const remoteGroups = Array.isArray(item.remote_group_ids) && item.remote_group_ids.length
-                    ? item.remote_group_ids.join(", ")
-                    : "未返回";
-                  const action = item.action === "updated" ? "更新" : item.action === "created" ? "新建" : "同步";
-                  return (
-                    <div key={`${item.account_id}-${index}`}>
-                      {item.account_id} · {item.email || "本地账号"} · {action} · 目标分组 {targetGroups} · 远端分组 {remoteGroups}
-                    </div>
-                  );
-                })}
-              </div>
-              {result.results.length > 20 && <div className="mt-1 text-[11px] text-emerald-700">其余 {result.results.length - 20} 个账号已省略。</div>}
-            </div>
-          )}
-          <div className="text-[11px] text-slate-500">本次上传写入的并发数：<span className="tnum font-semibold text-slate-700">{result.concurrency ?? 3}</span></div>
-          {(() => {
-            const mismatch = sub2apiConcurrencyMismatch(result);
-            if (!mismatch) return null;
-            return (
-              <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-medium leading-relaxed text-amber-800">
-                远端并发设置未同步：目标 {mismatch.target}，远端 concurrency={mismatch.remoteConcurrency ?? "未知"}，远端 load_factor={mismatch.remoteLoadFactor ?? "未知"}，请检查 Sub2API 更新接口兼容性。
-              </div>
-            );
-          })()}
-          {(result.errors || []).length > 0 && (
-            <div className="space-y-1 text-xs text-red-700">
-              {result.errors.slice(0, 8).map((item, index) => <div key={`${item.account_id}-${index}`}>{item.account_id} · {item.email || "本地账号"} · {item.error}</div>)}
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}

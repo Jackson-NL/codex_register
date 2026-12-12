@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   UserPlus, Loader2, CheckCircle2, XCircle, Clock, ExternalLink, MonitorUp, Bug,
-  Mail, RefreshCw, Ban, Copy, Check, Layers,
+  Mail, RefreshCw, Ban, Copy, Check, Layers, Trash2,
 } from "lucide-react";
 import {
   Panel, Button, Badge, Input, Switch, Modal, PageHeader, StageStepper,
@@ -646,7 +646,47 @@ export default function Register() {
     }
   }, []);
 
+  // ---------------- 注册记录删除 ----------------
+  // 只删注册记录本身，不动账号。运行中的任务后端会 409 拒绝，这里也提前禁用按钮。
+  const [deletingRecords, setDeletingRecords] = useState(false);
+  const [confirmDeleteRec, setConfirmDeleteRec] = useState(null); // { ids: number[], label: string }
+
+  const deleteRecords = useCallback((ids, label) => {
+    const clean = (ids || []).filter((x) => x != null);
+    if (!clean.length) return;
+    setConfirmDeleteRec({ ids: clean, label: label || `${clean.length} 条记录` });
+  }, []);
+
+  const doDeleteRecords = useCallback(async () => {
+    const target = confirmDeleteRec;
+    if (!target) return;
+    setDeletingRecords(true);
+    try {
+      if (target.ids.length === 1) {
+        await api.registrations.del(target.ids[0]);
+      } else {
+        await api.registrations.batchDelete(target.ids);
+      }
+      toast(`已删除 ${target.ids.length} 条注册记录`, "success");
+      // 清掉指向被删记录的状态，避免轮询 404 噪音
+      setActive((prev) => (prev && target.ids.includes(prev.id) ? null : prev));
+      setFocusedReg((prev) => (prev && target.ids.includes(prev.id) ? null : prev));
+      setCredDrawer((prev) => (prev && target.ids.includes(prev.id) ? null : prev));
+      setConfirmDeleteRec(null);
+      await loadHistory();
+    } catch (e) {
+      toast(`删除失败: ${e.message}`, "error");
+    } finally {
+      setDeletingRecords(false);
+    }
+  }, [confirmDeleteRec, loadHistory]);
+
   // ---------------- 派生数据 ----------------
+  // ★ 2026-11-13 修复：`historyRows` 必须先声明 ★
+  // 原先 `failedRecordIds` 写在它前面（原 684-688 行），依赖数组里引用了
+  // 尚未初始化的 const，触发
+  //   ReferenceError: can't access lexical declaration 'historyRows' before initialization
+  // （const/let 的暂时性死区）。Register 整组件渲染失败 → 注册工作台打不开。
   const historyRows = useMemo(() => history.map((r) => {
     const res = parseRegisterResult(r);
     return {
@@ -657,6 +697,12 @@ export default function Register() {
       duration: formatRegDuration(r.created_at, r.finished_at),
     };
   }), [history]);
+
+  // 失败记录 id 列表（供"一键清理"用）
+  const failedRecordIds = useMemo(
+    () => historyRows.filter((r) => r.status === "failed").map((r) => r.id),
+    [historyRows],
+  );
 
   const batchIsRunning = batchActive?.status === "running";
   const displayReg = pickDisplayRegister({ focusedReg, batchActive, active, historyRows });
@@ -805,6 +851,19 @@ export default function Register() {
         <div className="flex items-center gap-2">
           <span className="text-[13px] font-medium text-slate-700">注册记录</span>
           <span className="text-xs text-slate-400">共 {history.length} 次</span>
+          {failedRecordIds.length > 0 && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="ml-auto text-slate-500 hover:text-red-600"
+              icon={<Trash2 size={12} />}
+              disabled={deletingRecords}
+              title={`删除全部 ${failedRecordIds.length} 条失败记录`}
+              onClick={() => deleteRecords(failedRecordIds, `${failedRecordIds.length} 条失败记录`)}
+            >
+              清理失败 {failedRecordIds.length}
+            </Button>
+          )}
         </div>
         <div className="mt-2 flex gap-2">
           <select
@@ -854,6 +913,15 @@ export default function Register() {
                         {copiedId === r.id ? "已复制" : "复制"}
                       </Button>
                       {r.status === "success" && <Button variant="ghost" size="sm" onClick={() => setCredDrawer(r)}>凭据</Button>}
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-slate-400 hover:text-red-600"
+                        icon={<Trash2 size={12} />}
+                        title={isRunningStatus(r.status) ? "任务运行中，请先停止" : `删除 reg_${r.id} 记录`}
+                        disabled={isRunningStatus(r.status)}
+                        onClick={() => deleteRecords([r.id], `reg_${r.id}`)}
+                      />
                     </div>
                   </div>
                 </div>
@@ -1309,6 +1377,33 @@ export default function Register() {
 
         </div>
       </div>
+
+      {/* 删除注册记录确认 */}
+      <Modal
+        open={!!confirmDeleteRec}
+        onClose={() => (deletingRecords ? null : setConfirmDeleteRec(null))}
+        title="删除注册记录"
+      >
+        {confirmDeleteRec && (
+          <div className="space-y-3">
+            <div className="text-[13px] text-slate-700">
+              确认删除 <span className="font-medium text-red-600">{confirmDeleteRec.label}</span>？
+            </div>
+            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[12px] leading-relaxed text-amber-800">
+              只删除注册记录本身，<span className="font-medium">不会删除已注册成功的账号</span>。
+              删除后记录不可恢复，日志与调试抓包一并清除。
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <Button variant="ghost" size="sm" disabled={deletingRecords}
+                onClick={() => setConfirmDeleteRec(null)}>取消</Button>
+              <Button variant="danger" size="sm" loading={deletingRecords}
+                icon={<Trash2 size={12} />} onClick={doDeleteRecords}>
+                确认删除
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* 凭据详情弹窗（历史记录查看凭据，受控脱敏） */}
       <Modal open={!!credDrawer} onClose={() => setCredDrawer(null)}

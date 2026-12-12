@@ -107,6 +107,13 @@ export const FILTER_DEFS = {
     { value: "error", label: "上传异常" },
     { value: "token_error", label: "No access token" },
   ],
+  chatgpt2api: [
+    { value: "all", label: "全部 ChatGPT2API" },
+    { value: "not_uploaded", label: "未同步" },
+    { value: "synced", label: "已同步" },
+    { value: "error", label: "上传异常" },
+    { value: "token_error", label: "No access token" },
+  ],
   rt: [
     { value: "all", label: "全部 RT" },
     { value: "with_rt", label: "有 RT" },
